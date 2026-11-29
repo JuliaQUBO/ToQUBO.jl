@@ -1448,6 +1448,18 @@ function test_compiler_incumbent_rejections_and_fallbacks()
         @test cached_meta["incumbent"]["status"] == "accepted"
         @test cached_meta["objective_bounds"]["range"] == 1.0
         @test MOI.get(cached, Attributes.ConstraintEncodingPenalty(), c_cached) == 2.0
+
+        conflicting = Dict{Any,Float64}(v1 => 0.0, v1.value => 1.0, v2 => 1.0)
+        if use_policy_incumbent
+            MOI.set(cached, Attributes.PenaltyPolicy(), Attributes.ObjectiveRangePenalty(conflicting))
+        else
+            MOI.set(cached, Attributes.PenaltyIncumbent(), conflicting)
+        end
+        MOI.optimize!(cached)
+        copied_meta = MOI.get(cached, Attributes.PenaltyPolicyMetadata())
+        @test copied_meta["incumbent"]["status"] == "rejected"
+        @test copied_meta["incumbent"]["reason"] == "Candidate assignment contains duplicate variable keys"
+        @test MOI.get(cached, Attributes.ConstraintEncodingPenalty(), c_cached) == 102.0
     end
 
     return nothing
@@ -1463,7 +1475,8 @@ function test_compiler_incumbent_aliases_after_copy()
             ((x.value => 1.0, x => 0.0), duplicate),
             ((x => 0.0, x.value => 1.0), duplicate),
             ((x => 0.0, x.value => 0//1), nothing),
-            ((x.value => true, x => 1.0), invalid),
+            ((x.value => false, x => 0.0), invalid),
+            ((x => 0.0, x.value => false), invalid),
         )
             # The immutable dictionary lets the test explicitly reverse iteration order.
             incumbent = Base.ImmutableDict(Base.ImmutableDict{Any,Any}(), entries..., y => 1.0)
