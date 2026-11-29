@@ -222,33 +222,52 @@ function _map_incumbent_indices(::Any, incumbent::AbstractVector)
     return copy(incumbent)
 end
 
-function _map_incumbent_indices(index_map, incumbent::AbstractDict)
-    mapped = Dict{Any,Any}()
+# A dictionary would overwrite values when distinct keys map to the same variable.
+# Keep every entry in that case so the compiler can validate their exact values.
+struct _RemappedIncumbent
+    entries::Vector{Pair{Any,Any}}
+end
 
-    for (k, v) in incumbent
-        if k isa VI
-            mapped[_apply_incumbent_index_map(index_map, k)] = v
-        elseif k isa Integer && !(k isa Bool)
-            mapped[_apply_incumbent_index_map(index_map, VI(Int(k)))] = v
-        elseif !(k isa Number) && hasproperty(k, :index) && getproperty(k, :index) isa VI
-            vi = getproperty(k, :index)::VI
-            if hasproperty(k, :model)
-                jm = getproperty(k, :model)
-                moi_model = hasproperty(jm, :moi_backend) ? getproperty(jm, :moi_backend) : jm
-                if moi_model isa MOI.ModelLike && !MOI.is_valid(moi_model, vi)
-                    mapped[VI(-abs(vi.value) - 1)] = v
-                else
-                    mapped[k] = v
-                end
+_incumbent_entries(incumbent::AbstractDict) = incumbent
+_incumbent_entries(incumbent::_RemappedIncumbent) = incumbent.entries
+
+function _map_incumbent_key(index_map, key)
+    if key isa VI
+        return _apply_incumbent_index_map(index_map, key)
+    elseif key isa Integer && !(key isa Bool)
+        return _apply_incumbent_index_map(index_map, VI(Int(key)))
+    elseif !(key isa Number) && hasproperty(key, :index) && getproperty(key, :index) isa VI
+        vi = getproperty(key, :index)::VI
+        if hasproperty(key, :model)
+            jm = getproperty(key, :model)
+            moi_model = hasproperty(jm, :moi_backend) ? getproperty(jm, :moi_backend) : jm
+            if moi_model isa MOI.ModelLike && !MOI.is_valid(moi_model, vi)
+                return VI(-abs(vi.value) - 1)
+            end
+            return key
+        end
+        return _apply_incumbent_index_map(index_map, vi)
+    end
+    return key
+end
+
+function _map_incumbent_indices(index_map, incumbent::Union{AbstractDict,_RemappedIncumbent})
+    mapped = Dict{Any,Any}()
+    entries = nothing
+
+    for (key, value) in _incumbent_entries(incumbent)
+        mapped_key = _map_incumbent_key(index_map, key)
+        if isnothing(entries)
+            if !haskey(mapped, mapped_key)
+                mapped[mapped_key] = value
                 continue
             end
-            mapped[_apply_incumbent_index_map(index_map, vi)] = v
-        else
-            mapped[k] = v
+            entries = collect(mapped)
         end
+        push!(entries, mapped_key => value)
     end
 
-    return mapped
+    return isnothing(entries) ? mapped : _RemappedIncumbent(entries)
 end
 
 abstract type AutomaticPenaltyPolicy end
@@ -1460,6 +1479,8 @@ The candidate may be supplied as:
   or JuMP variable references,
 - an `AbstractVector` or `Tuple` ordered according to `ToQUBO.original_variables(model)`,
 - or `nothing` to clear the candidate.
+
+If different dictionary keys identify the same variable, their values must agree exactly.
 
 On each compilation, ToQUBO independently validates that the candidate covers
 every source variable with finite values, satisfies every source constraint,

@@ -1453,6 +1453,58 @@ function test_compiler_incumbent_rejections_and_fallbacks()
     return nothing
 end
 
+function test_compiler_incumbent_aliases_after_copy()
+    source, (x, y), constraint = _build_binary_equality_fixture()
+    duplicate = "Candidate assignment contains duplicate variable keys"
+    invalid = "Candidate assignment contains invalid or non-finite numeric values"
+
+    @testset "Incumbent aliases after model copy" begin
+        for (entries, reason) in (
+            ((x.value => 1.0, x => 0.0), duplicate),
+            ((x => 0.0, x.value => 1.0), duplicate),
+            ((x => 0.0, x.value => 0//1), nothing),
+            ((x.value => true, x => 1.0), invalid),
+        )
+            # The immutable dictionary lets the test explicitly reverse iteration order.
+            incumbent = Base.ImmutableDict(Base.ImmutableDict{Any,Any}(), entries..., y => 1.0)
+            for in_policy in (false, true)
+                model = ToQUBO.Optimizer{Float64}()
+                if in_policy
+                    MOI.set(model, Attributes.PenaltyPolicy(), Attributes.ObjectiveRangePenalty(incumbent))
+                else
+                    MOI.set(model, Attributes.PenaltyIncumbent(), incumbent)
+                end
+                indices = MOI.copy_to(model, source)
+                copied_constraint = indices[constraint]
+
+                for copy_number in 1:2
+                    if copy_number == 2
+                        copied = ToQUBO.Optimizer{Float64}()
+                        indices = MOI.copy_to(copied, model)
+                        model = copied
+                        copied_constraint = indices[copied_constraint]
+                    end
+                    MOI.optimize!(model)
+                    metadata = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+                    penalty = MOI.get(model, Attributes.ConstraintEncodingPenalty(), copied_constraint)
+                    if isnothing(reason)
+                        @test metadata["incumbent"]["status"] == "accepted"
+                        @test metadata["objective_bounds"]["source"] == "verified_incumbent_bounds"
+                        @test penalty == 2.0
+                    else
+                        @test metadata["incumbent"]["status"] == "rejected"
+                        @test metadata["incumbent"]["reason"] == reason
+                        @test metadata["objective_bounds"]["source"] == "compiled_pbf_bounds"
+                        @test penalty == 102.0
+                    end
+                end
+            end
+        end
+    end
+
+    return nothing
+end
+
 function test_compiler_incumbent_revalidation_after_model_edits()
     # Acceptance Criterion 4: second compilation after changing objective, constraints, or encoding
     # cannot reuse stale validation or bound values.
@@ -1689,6 +1741,7 @@ function test_compiler_penalties()
         test_compiler_incumbent_penalty_exact_fixture()
         test_compiler_incumbent_enumerated_variants()
         test_compiler_incumbent_rejections_and_fallbacks()
+        test_compiler_incumbent_aliases_after_copy()
         test_compiler_incumbent_revalidation_after_model_edits()
     end
 

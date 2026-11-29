@@ -501,15 +501,16 @@ function _normalize_candidate_assignment(model::Virtual.Model{T}, raw) where {T}
     source_vars = _source_variables_in_order(model)
     source_set = Set(source_vars)
 
-    if raw isa AbstractDict
-        if isempty(raw) && !isempty(source_vars)
+    if raw isa Union{AbstractDict,Attributes._RemappedIncumbent}
+        entries = Attributes._incumbent_entries(raw)
+        if isempty(entries) && !isempty(source_vars)
             return nothing, nothing, "Candidate assignment is incomplete: missing source variables"
         end
 
         cand_t = Dict{VI,T}()
         cand_q = Dict{VI,Rational{BigInt}}()
 
-        for (k, v) in raw
+        for (k, v) in entries
             vi = if k isa VI
                 k
             elseif k isa Integer && !(k isa Bool)
