@@ -222,14 +222,22 @@ function _map_incumbent_indices(::Any, incumbent::AbstractVector)
     return copy(incumbent)
 end
 
-# A dictionary would overwrite values when distinct keys map to the same variable.
-# Keep every entry in that case so the compiler can validate their exact values.
-struct _RemappedIncumbent
-    entries::Vector{Pair{Any,Any}}
+# Keep the usual mapped dictionary view for attribute reads, while retaining the
+# displaced values for validation and any subsequent remap.
+struct _RemappedIncumbent <: AbstractDict{Any,Any}
+    values::Dict{Any,Any}
+    aliases::Vector{Pair{Any,Any}}
 end
 
+Base.get(incumbent::_RemappedIncumbent, key, default) = get(incumbent.values, key, default)
+Base.iterate(incumbent::_RemappedIncumbent, state...) = iterate(incumbent.values, state...)
+Base.length(incumbent::_RemappedIncumbent) = length(incumbent.values)
+
 _incumbent_entries(incumbent::AbstractDict) = incumbent
-_incumbent_entries(incumbent::_RemappedIncumbent) = incumbent.entries
+function _incumbent_entries(incumbent::_RemappedIncumbent)
+    # Keep the same dictionary value when an already-mapped attribute is copied again.
+    return Iterators.flatten((incumbent.aliases, incumbent.values))
+end
 
 function _map_incumbent_key(index_map, key)
     if key isa VI
@@ -251,23 +259,19 @@ function _map_incumbent_key(index_map, key)
     return key
 end
 
-function _map_incumbent_indices(index_map, incumbent::Union{AbstractDict,_RemappedIncumbent})
+function _map_incumbent_indices(index_map, incumbent::AbstractDict)
     mapped = Dict{Any,Any}()
-    entries = nothing
+    aliases = Pair{Any,Any}[]
 
     for (key, value) in _incumbent_entries(incumbent)
         mapped_key = _map_incumbent_key(index_map, key)
-        if isnothing(entries)
-            if !haskey(mapped, mapped_key)
-                mapped[mapped_key] = value
-                continue
-            end
-            entries = collect(mapped)
+        if haskey(mapped, mapped_key)
+            push!(aliases, mapped_key => mapped[mapped_key])
         end
-        push!(entries, mapped_key => value)
+        mapped[mapped_key] = value
     end
 
-    return isnothing(entries) ? mapped : _RemappedIncumbent(entries)
+    return isempty(aliases) ? mapped : _RemappedIncumbent(mapped, aliases)
 end
 
 abstract type AutomaticPenaltyPolicy end

@@ -1474,16 +1474,12 @@ function test_compiler_incumbent_aliases_after_copy()
                 else
                     MOI.set(model, Attributes.PenaltyIncumbent(), incumbent)
                 end
-                indices = MOI.copy_to(model, source)
-                copied_constraint = indices[constraint]
 
-                for copy_number in 1:2
-                    if copy_number == 2
-                        copied = ToQUBO.Optimizer{Float64}()
-                        indices = MOI.copy_to(copied, model)
-                        model = copied
-                        copied_constraint = indices[copied_constraint]
-                    end
+                for _ in 1:2
+                    # Copying into the same optimizer also remaps its existing attributes.
+                    indices = MOI.copy_to(model, source)
+                    copied_constraint = indices[constraint]
+                    copied_x, copied_y = indices[x], indices[y]
                     MOI.optimize!(model)
                     metadata = MOI.get(model, Attributes.PenaltyPolicyMetadata())
                     penalty = MOI.get(model, Attributes.ConstraintEncodingPenalty(), copied_constraint)
@@ -1491,6 +1487,16 @@ function test_compiler_incumbent_aliases_after_copy()
                         @test metadata["incumbent"]["status"] == "accepted"
                         @test metadata["objective_bounds"]["source"] == "verified_incumbent_bounds"
                         @test penalty == 2.0
+                        expected_incumbent = Dict(copied_x => 0.0, copied_y => 1.0)
+                        if in_policy
+                            policy = MOI.get(model, Attributes.PenaltyPolicy())
+                            @test policy.incumbent[copied_x] === 0.0
+                            @test policy == Attributes.ObjectiveRangePenalty(expected_incumbent)
+                        else
+                            mapped_incumbent = MOI.get(model, Attributes.PenaltyIncumbent())
+                            @test mapped_incumbent[copied_x] === 0.0
+                            @test mapped_incumbent == expected_incumbent
+                        end
                     else
                         @test metadata["incumbent"]["status"] == "rejected"
                         @test metadata["incumbent"]["reason"] == reason
