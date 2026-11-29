@@ -1449,17 +1449,20 @@ function test_compiler_incumbent_rejections_and_fallbacks()
         @test cached_meta["objective_bounds"]["range"] == 1.0
         @test MOI.get(cached, Attributes.ConstraintEncodingPenalty(), c_cached) == 2.0
 
-        conflicting = Dict{Any,Float64}(v1 => 0.0, v1.value => 1.0, v2 => 1.0)
-        if use_policy_incumbent
-            MOI.set(cached, Attributes.PenaltyPolicy(), Attributes.ObjectiveRangePenalty(conflicting))
-        else
-            MOI.set(cached, Attributes.PenaltyIncumbent(), conflicting)
+        for aliases in ((v1 => 0.0, v1.value => 1.0), (v1.value => 1.0, v1 => 0.0))
+            MOIU.reset_optimizer(cached)
+            conflicting = Base.ImmutableDict(Base.ImmutableDict{Any,Float64}(), aliases..., v2 => 1.0)
+            if use_policy_incumbent
+                MOI.set(cached, Attributes.PenaltyPolicy(), Attributes.ObjectiveRangePenalty(conflicting))
+            else
+                MOI.set(cached, Attributes.PenaltyIncumbent(), conflicting)
+            end
+            MOI.optimize!(cached)
+            copied_meta = MOI.get(cached, Attributes.PenaltyPolicyMetadata())
+            @test copied_meta["incumbent"]["status"] == "rejected"
+            @test copied_meta["incumbent"]["reason"] == "Candidate assignment contains duplicate variable keys"
+            @test MOI.get(cached, Attributes.ConstraintEncodingPenalty(), c_cached) == 102.0
         end
-        MOI.optimize!(cached)
-        copied_meta = MOI.get(cached, Attributes.PenaltyPolicyMetadata())
-        @test copied_meta["incumbent"]["status"] == "rejected"
-        @test copied_meta["incumbent"]["reason"] == "Candidate assignment contains duplicate variable keys"
-        @test MOI.get(cached, Attributes.ConstraintEncodingPenalty(), c_cached) == 102.0
     end
 
     return nothing
@@ -1482,16 +1485,25 @@ function test_compiler_incumbent_aliases_after_copy()
             incumbent = Base.ImmutableDict(Base.ImmutableDict{Any,Any}(), entries..., y => 1.0)
             for in_policy in (false, true)
                 model = ToQUBO.Optimizer{Float64}()
-                if in_policy
-                    MOI.set(model, Attributes.PenaltyPolicy(), Attributes.ObjectiveRangePenalty(incumbent))
+                attr, value = if in_policy
+                    Attributes.PenaltyPolicy(), Attributes.ObjectiveRangePenalty(incumbent)
                 else
-                    MOI.set(model, Attributes.PenaltyIncumbent(), incumbent)
+                    Attributes.PenaltyIncumbent(), incumbent
                 end
+                MOI.set(model, attr, value)
 
-                for _ in 1:2
-                    # Emptying keeps the optimizer attributes for the next remap.
-                    MOI.empty!(model)
-                    indices = MOI.copy_to(model, source)
+                for route in (:initial, :destination_attribute, :source_attribute)
+                    copy_source = source
+                    if route === :destination_attribute
+                        # Emptying keeps the optimizer attributes for the next remap.
+                        MOI.empty!(model)
+                    elseif route === :source_attribute
+                        copy_source = MOIU.UniversalFallback(MOIU.Model{Float64}())
+                        MOI.copy_to(copy_source, source)
+                        MOI.set(copy_source, attr, MOI.get(model, attr))
+                        model = ToQUBO.Optimizer{Float64}()
+                    end
+                    indices = MOI.copy_to(model, copy_source)
                     copied_constraint = indices[constraint]
                     copied_x, copied_y = indices[x], indices[y]
                     MOI.optimize!(model)

@@ -1485,6 +1485,9 @@ The candidate may be supplied as:
 - or `nothing` to clear the candidate.
 
 If different dictionary keys identify the same variable, their values must agree exactly.
+After a model copy, keys that map to the same index appear once in the dictionary
+view used by lookup, iteration, and equality. The compiler still validates every
+supplied value and reports a rejection in [`PenaltyPolicyMetadata`](@ref).
 
 On each compilation, ToQUBO independently validates that the candidate covers
 every source variable with finite values, satisfies every source constraint,
