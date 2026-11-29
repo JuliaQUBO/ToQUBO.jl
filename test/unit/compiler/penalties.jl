@@ -1476,7 +1476,8 @@ function test_compiler_incumbent_aliases_after_copy()
                 end
 
                 for _ in 1:2
-                    # Copying into the same optimizer also remaps its existing attributes.
+                    # Emptying keeps the optimizer attributes for the next remap.
+                    MOI.empty!(model)
                     indices = MOI.copy_to(model, source)
                     copied_constraint = indices[constraint]
                     copied_x, copied_y = indices[x], indices[y]
