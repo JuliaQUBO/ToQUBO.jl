@@ -19,6 +19,35 @@ function _rehash_differently!(d::Dict)
     return false
 end
 
+function _hamiltonian_order_layouts(contributions)
+    SAF = MOI.ScalarAffineFunction{Float64}
+    insertion_orders = ((1, 2, 3), (1, 3, 2), (2, 1, 3), (2, 3, 1), (3, 1, 2), (3, 2, 1))
+
+    # Dict traversal can stay fixed when only insertion order changes. Vary
+    # the shared index and table size while keeping the canonical type order.
+    for id in 1:256, capacity in (0, 16, 64)
+        indices = (
+            MOI.ConstraintIndex{SAF,MOI.EqualTo{Float64}}(id),
+            MOI.ConstraintIndex{SAF,MOI.GreaterThan{Float64}}(id),
+            MOI.ConstraintIndex{SAF,MOI.LessThan{Float64}}(id),
+        )
+        rounded_sums = map(insertion_orders) do order
+            terms = Dict{MOI.ConstraintIndex,Float64}()
+            sizehint!(terms, capacity)
+            for j in order
+                terms[indices[j]] = contributions[j]
+            end
+            return foldl(+, values(terms); init = 0.0)
+        end
+        zero_order = findfirst(iszero, rounded_sums)
+        one_order = findfirst(==(1.0), rounded_sums)
+        if !isnothing(zero_order) && !isnothing(one_order)
+            return indices, capacity, (insertion_orders[zero_order], insertion_orders[one_order])
+        end
+    end
+    error("Could not construct Dict layouts with different rounded Hamiltonian sums")
+end
+
 function test_compiler_traversal_order()
     @testset "Deterministic traversal order" begin
         ordered = ToQUBO.Compiler._ordered_pairs
@@ -85,38 +114,28 @@ function test_compiler_traversal_order()
         @testset "Hamiltonian accumulation follows the specified order" begin
             T = Float64
             V = MOI.VariableIndex
-            EQ = MOI.ConstraintIndex{SAF,MOI.EqualTo{T}}(1)
-            GT = MOI.ConstraintIndex{SAF,MOI.GreaterThan{T}}(1)
-            LT = MOI.ConstraintIndex{SAF,MOI.LessThan{T}}(1)
-            # Constant contributions 2^53, 1, -2^53. In the specified order
-            # (EqualTo, GreaterThan, LessThan) the float sum is
-            # ((2^53 + 1) - 2^53) = 0 after rounding; other orders give 1.
-            contribution = Dict(EQ => T(2)^53, GT => one(T), LT => -T(2)^53)
+            # Canonical type order gives ((2^53 + 1) - 2^53) == 0.0 after
+            # rounding. A raw order that cancels the large terms first gives 1.0.
+            contributions = (T(2)^53, one(T), -T(2)^53)
+            indices, capacity, orders = _hamiltonian_order_layouts(contributions)
             arch = QUBOTools.GenericArchitecture()
-            verdicts = Set{Any}()
-            raw_orders = Set{Any}()
-            rng = Random.MersenneTwister(0x2731)
-            for capacity in (0, 16, 256), _ = 1:8
+            for (order, raw_sum) in zip(orders, (0.0, 1.0))
                 m = ToQUBO.Optimizer{T}()
                 MOI.set(m, MOI.ObjectiveFunction{SAF}(), MOI.ScalarAffineFunction(MOI.ScalarAffineTerm{T}[], zero(T)))
                 sizehint!(m.g, capacity)
-                for ci in Random.shuffle(rng, [EQ, GT, LT])
+                for j in order
+                    ci = indices[j]
                     g = PBO.PBF{V,T}()
-                    g[nothing] = contribution[ci]
+                    g[nothing] = contributions[j]
                     m.g[ci] = g
                     m.ρ[ci] = one(T)
                 end
-                push!(raw_orders, collect(keys(m.g)))
+                @test foldl(+, (g[nothing] for g in values(m.g)); init = zero(T)) == raw_sum
                 ToQUBO.Compiler.objective_function(m, arch)
                 @test m.H[nothing] == zero(T)
-                push!(verdicts, ToQUBO.Compiler._verify_hamiltonian_assembly_exact(m, m.ρ, m.θ, m.η))
+                @test ToQUBO.Compiler._verify_hamiltonian_assembly_exact(m, m.ρ, m.θ, m.η) ==
+                      (false, "Assembled Hamiltonian coefficients lost precision in floating-point arithmetic")
             end
-            # The float assembly (0) differs from the exact sum (1), so it is
-            # rejected, with the same verdict for every insertion order.
-            @test length(raw_orders) > 1  # the Dict order really varied
-            @test length(verdicts) == 1
-            @test first(verdicts) ==
-                  (false, "Assembled Hamiltonian coefficients lost precision in floating-point arithmetic")
         end
 
         @testset "SOS1 ties ignore expansion order" begin
