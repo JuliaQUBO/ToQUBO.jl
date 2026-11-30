@@ -262,9 +262,11 @@ function _affine_square_needs_check(::Type{T}, q, l, u, discretize) where {T}
     span >= unit * (BigInt(1) << (precision(T) ÷ 2)) && return true
     discretize && return false
 
-    # Power-of-two coefficients can fit the significand yet square outside
-    # the exponent range when the original scale is kept.
-    return !isfinite(T(span)^2) || iszero(T(unit)^2)
+    # A retained row also includes the slack expansion. For a nonnegative
+    # slack bounded by the required span, the absolute sum of the augmented
+    # coefficients is at most three spans. Round this estimate up by a
+    # power of two to catch overflow of cross terms as well as squares.
+    return !isfinite(T(4span)^2) || iszero(T(unit)^2)
 end
 
 function _affine_bound_is_redundant((l, u), s)
@@ -411,6 +413,9 @@ end
 
 function _square_affine_inequality(model, ci, g, recovered, slack, s)
     p = g^2
+    if !Attributes.ignore_feasible_constraints(model) && any(!isfinite, values(p))
+        _affine_inequality_precision_error!(model, ci, "The retained squared penalty is not finite.")
+    end
     if !isnothing(recovered)
         slack_q = _pbf_to_rational(Virtual.expansion(slack))
         slack_penalty = Virtual.penaltyfn(slack)

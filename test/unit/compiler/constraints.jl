@@ -578,12 +578,22 @@ function test_compiler_affine_inequality_bound_rounding()
         for (weights, constant, bits) in (
             ([c, 2c], -3c, 2),
             ([2.0^600], -2.0^600, 1),
+            ([1.5 * 2.0^511], -1.5 * 2.0^511, 1),
         )
             model, _ = fixture(
                 weights, constant, MOI.LessThan(0.0); ignore = false, slack_bits = bits,
             )
             @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
             @test MOI.get(model, MOI.RawStatusString()) == "Unrepresentable affine inequality"
+        end
+
+        for c in (2.0^511, 2.0^-537)
+            model, ci = fixture([c], -c, MOI.LessThan(0.0); ignore = false, slack_bits = 1)
+            # These coefficients fit, even though they need the range check.
+            MOI.set(model, Attributes.ConstraintEncodingPenaltyHint(), ci, 1.0)
+            MOI.optimize!(model)
+            @test MOI.get(model, Attributes.CompilationStatus()) == MOI.LOCALLY_SOLVED
+            @test all(isfinite, values(model.g[ci]))
         end
 
         # One real slack bit cannot represent the intermediate lattice value.
