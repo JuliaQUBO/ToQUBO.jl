@@ -27,6 +27,6 @@ By default, quadratization can assign different auxiliary indices when the same
 pseudo-Boolean terms arrive in a different order. Enable
 [`ToQUBO.Attributes.StableQuadratization`](@ref) to process those terms in sorted
 order. [`ToQUBO.Attributes.StableCompilation`](@ref) also enables this behavior.
-The stability guarantee covers the Hamiltonian coefficient map for a fixed
-expanded polynomial, variable numbering, quadratization method and
-PseudoBooleanOptimization version.
+For a fixed expanded polynomial, variable numbering, objective sense,
+quadratization method and PseudoBooleanOptimization version, the Hamiltonian
+coefficient map is independent of the starting term order.
