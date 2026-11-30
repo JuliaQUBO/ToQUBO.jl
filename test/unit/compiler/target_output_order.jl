@@ -39,7 +39,16 @@ function test_compiler_target_output_order()
         @testset "Compiled Hamiltonian" begin
             forward = _target_output_terms(_target_output_fixture(1:12; stable = true))
             reversed = _target_output_terms(_target_output_fixture(12:-1:1; stable = true))
-            ordinary = _target_output_terms(_target_output_fixture(1:12; stable = false))
+            ordinary_model = _target_output_fixture(1:12; stable = false)
+            ordinary = _target_output_terms(ordinary_model)
+            h = ToQUBO.Compiler._term_slots(ordinary_model.H)
+            @test ordinary.affine == [(only(term).value, c) for (term, c) in h if length(term) == 1]
+            @test ordinary.quadratic == [
+                begin
+                    x, y = term
+                    (x.value, y.value, c)
+                end for (term, c) in h if length(term) == 2
+            ]
             @test forward.constant === reversed.constant === ordinary.constant
             @test forward.affine == reversed.affine == sort(ordinary.affine)
             @test forward.quadratic == reversed.quadratic

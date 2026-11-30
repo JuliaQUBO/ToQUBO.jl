@@ -10,8 +10,8 @@ endpoint index. The order applies to the compiled target returned by
 `TargetModel()` and sent to the child optimizer. Coefficients and endpoint
 orientation are preserved. The already-QUBO shortcut keeps the input order
 within each set of repeated keys, including reversed endpoints of the same
-pair. Floating-point arithmetic in earlier reformulation and downstream
-evaluation follows those operations.
+pair. The ordering guarantee applies to the emitted records. Floating-point
+reformulation and evaluation can still depend on their arithmetic order.
 
 ## Compiler Messages
 
