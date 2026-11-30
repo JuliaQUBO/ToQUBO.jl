@@ -1152,7 +1152,7 @@ function _verify_native_quadratic_redundancy!(
             compilation_error!(
                 model,
                 "Cannot verify redundancy of quadratic inequality $(ci.value) in exact " *
-                "arithmetic; the rounded bound may hide a source violation";
+                "arithmetic. The rounded bound may hide a source violation";
                 status = "Quadratic inequality redundancy could not be verified in exact arithmetic",
             )
         end

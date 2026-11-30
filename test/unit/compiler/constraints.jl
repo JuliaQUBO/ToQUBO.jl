@@ -253,17 +253,14 @@ function test_compiler_constraints_quadratic_greater_than_always_feasible()
 end
 
 function test_compiler_quadratic_inequality_bound_rounding()
-    # Every input coefficient is exactly representable in Float64. The
-    # positive unit term can be lost in the bound sum, or while combining
-    # diagonal and affine contributions to the same encoded monomial.
     limit = 2.0^54
+    arch = ToQUBO.Compiler.GenericArchitecture()
     for discretize in (false, true), sign in (1.0, -1.0), diagonal in (false, true)
-        for (margin, ignore_feasible) in ((0.0, true), (0.0, false), (4.0, true))
+        function fixture((quadratic, affine), margin, ignore_feasible)
             model = ToQUBO.Optimizer{Float64}()
             (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
-            quad_term = diagonal ? MOI.ScalarQuadraticTerm(2.0 * sign * limit, y, y) :
-                        MOI.ScalarQuadraticTerm(sign, x, y)
-            affine_term = MOI.ScalarAffineTerm(sign * (diagonal ? 1.0 : limit), y)
+            quad_term = MOI.ScalarQuadraticTerm(sign * quadratic, diagonal ? y : x, y)
+            affine_term = MOI.ScalarAffineTerm(sign * affine, y)
             f = MOI.ScalarQuadraticFunction([quad_term], [affine_term], 0.0)
             rhs = sign * (limit + margin)
             s = sign > 0 ? MOI.LessThan(rhs) : MOI.GreaterThan(rhs)
@@ -277,7 +274,29 @@ function test_compiler_quadratic_inequality_bound_rounding()
             MOI.set(model, Attributes.Discretize(), discretize)
             MOI.set(model, Attributes.IgnoreFeasibleConstraints(), ignore_feasible)
             MOI.set(model, Attributes.Warnings(), false)
+            return model, ci
+        end
 
+        # Both bilinear rows violate the exact bound by one at (1, 1). If
+        # the small term is visited after the two large terms cancel, swap
+        # the magnitudes between the same two monomials. The diagonal row
+        # instead loses the unit term while the residual is constructed.
+        variants = diagonal ? ((2.0 * limit, 1.0),) : ((1.0, limit), (limit, 1.0))
+        choice = findfirst(variants) do coefficients
+            probe, ci = fixture(coefficients, 0.0, true)
+            ToQUBO.Compiler.variables!(probe, arch)
+            f = MOI.get(probe, MOI.ConstraintFunction(), ci)
+            s = MOI.get(probe, MOI.ConstraintSet(), ci)
+            g = ToQUBO.Compiler._parse(probe, f, s, arch)
+            discretize && ToQUBO.Compiler._discretize!(g)
+            l, u = PBO.bounds(g)
+            return sign > 0 ? u <= 0 : l >= 0
+        end
+        @test !isnothing(choice)
+        isnothing(choice) && continue
+
+        for (margin, ignore_feasible) in ((0.0, true), (0.0, false), (4.0, true))
+            model, ci = fixture(variants[choice], margin, ignore_feasible)
             if iszero(margin)
                 @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
                 @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
