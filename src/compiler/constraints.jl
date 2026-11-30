@@ -217,7 +217,7 @@ function _prepare_affine_inequality(
         if !redundant && infeasible == (lower_q > 0) &&
            !_affine_square_needs_check(T, raw_q, l_q, u_q, discretize;
                include_constant = discretize) &&
-           _matches_exact_affine_bounds(g, bounds, raw_q)
+           _matches_exact_affine_bounds(g, bounds, raw_q, discretize)
             return (; g, bounds, recovered = nothing)
         end
         q = _recover_affine_inequality(raw_q, s, lower_q, upper_q)
@@ -229,7 +229,7 @@ function _prepare_affine_inequality(
         # residual is not needed for omission or for a penalty.
         return _materialize_affine_inequality(T, PBO.PBF{VI,Rational{BigInt}}())
     elseif redundant && !(quadratic && _affine_square_needs_check(T, raw_q, l_q, u_q, discretize)) &&
-           _matches_exact_affine_bounds(g, bounds, raw_q)
+           _matches_exact_affine_bounds(g, bounds, raw_q, discretize)
         return (; g, bounds, recovered = nothing)
     else
         # Retain a genuinely redundant row if requested. Keep its exact
@@ -242,11 +242,14 @@ function _prepare_affine_inequality(
     return _materialize_affine_inequality(T, q)
 end
 
-function _matches_exact_affine_bounds(g, (l, u), raw_q)
+function _matches_exact_affine_bounds(g, (l, u), raw_q, discretize)
     g_q = _pbf_to_rational(g)
-    if isnothing(g_q) || !_is_positive_rational_multiple(g_q, raw_q)
-        return false
-    end
+    isnothing(g_q) && return false
+
+    # A positive factor is part of discretization. A retained original
+    # residual must keep its magnitude when discretization is disabled.
+    matches = discretize ? _is_positive_rational_multiple(g_q, raw_q) : g_q == raw_q
+    matches || return false
     l_q, u_q = _pbf_bounds_rational(g_q)
     return _exact_rational(l) == l_q && _exact_rational(u) == u_q
 end

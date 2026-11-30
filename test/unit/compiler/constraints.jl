@@ -559,7 +559,7 @@ function test_compiler_affine_inequality_bound_rounding()
         ci = MOI.add_constraint(fixed, row, MOI.LessThan(-1.0))
         MOI.set(fixed, MOI.ObjectiveSense(), MOI.MIN_SENSE)
         MOI.set(fixed, MOI.ObjectiveFunction{MOI.VariableIndex}(), z)
-        MOI.set(fixed, Attributes.ConstraintEncodingMethod(), ci, Attributes.UnbalancedPenalty())
+        MOI.set(fixed, Attributes.ConstraintEncodingMethod(), ci, Attributes.UnbalancedPenalty(1.0, 1.0))
         MOI.set(fixed, Attributes.ConstraintEncodingPenaltyHint(), ci, 1.0)
         MOI.set(fixed, Attributes.IgnoreFeasibleConstraints(), false)
         MOI.set(fixed, Attributes.ErrorInfeasibleConstraints(), true)
@@ -567,6 +567,19 @@ function test_compiler_affine_inequality_bound_rounding()
         MOI.optimize!(fixed)
         @test MOI.get(fixed, Attributes.CompilationStatus()) == MOI.LOCALLY_SOLVED
         @test isempty(fixed.g[ci])
+
+        # The rounded constant is a positive multiple of the exact one.
+        # With discretization disabled the selected method needs its magnitude.
+        MOI.set(fixed.source_model, MOI.ConstraintSet(), ci, MOI.LessThan(1.0))
+        MOI.set(fixed, Attributes.Discretize(), false)
+        MOI.optimize!(fixed)
+        @test fixed.g[ci][nothing] == 2.0
+
+        MOI.set(fixed, Attributes.ConstraintEncodingMethod(), ci, Attributes.QuadraticPenalty())
+        MOI.set(fixed, Attributes.SlackVariableEncodingBits(), ci, 1)
+        MOI.optimize!(fixed)
+        slack = MOI.get(fixed, Attributes.SlackVariableEncodingFunction(), ci)
+        @test PBO.bounds(slack) == (0.0, 2.0)
 
         # The other endpoint controls the linear shortcut for a lower bound.
         model, ci = fixture([1.0, large], -large, MOI.GreaterThan(0.0))
