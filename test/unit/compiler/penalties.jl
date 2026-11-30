@@ -80,11 +80,12 @@ function _variable_penalty_test_model(; scale = nothing, offset = nothing, polic
     return model, x
 end
 
-function _fractional_gap_penalty_test_model(; policy = nothing)
+function _fractional_gap_penalty_test_model(; policy = nothing, stable = false)
     model = ToQUBO.Optimizer{Float64}()
     x = MOI.add_variable(model)
 
     !isnothing(policy) && MOI.set(model, Attributes.PenaltyPolicy(), policy)
+    stable && MOI.set(model, Attributes.StableCompilation(), true)
     MOI.set(model, Attributes.Discretize(), false)
     MOI.add_constraint(model, x, MOI.ZeroOne())
     MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
@@ -166,6 +167,97 @@ function test_compiler_fractional_penalty_gap_metadata()
     @test inferred["offset"] == 1.0
     @test inferred["selected_policy"] == "ObjectiveRangePenalty"
     @test metadata["fallback_count"] == 0
+
+    return nothing
+end
+
+function test_compiler_stable_fractional_penalty_gap()
+    @testset "Stable fractional penalty gap" begin
+        function compile_fractional_penalty(extra_count; stable = true)
+            model = ToQUBO.Optimizer{Float64}()
+            variables = MOI.add_variables(model, 131)
+            x, y, z = variables
+            for v in variables
+                MOI.add_constraint(model, v, MOI.ZeroOne())
+            end
+
+            # The added v²-v terms are identically zero on the encoded binary
+            # domain but can change the storage layout of the extracted PBF.
+            extra = variables[4:(3 + extra_count)]
+            linear = MOI.ScalarAffineTerm.([0.1, 0.3, 0.7], [x, y, z])
+            append!(linear, MOI.ScalarAffineTerm.(-1.0, extra))
+            diagonal = MOI.ScalarQuadraticTerm.(2.0, extra, extra)
+            c = MOI.add_constraint(
+                model,
+                MOI.ScalarQuadraticFunction(diagonal, linear, 0.0),
+                MOI.EqualTo(0.0),
+            )
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(
+                model,
+                MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(4.0, x)], 0.0),
+            )
+            MOI.set(model, Attributes.Discretize(), false)
+            MOI.set(model, Attributes.StableCompilation(), stable)
+            MOI.set(model, Attributes.PenaltyPolicy(), Attributes.UBPositivePenalty())
+            MOI.optimize!(model)
+            return model, c
+        end
+
+        plain, plain_c = compile_fractional_penalty(0)
+        expanded, expanded_c = compile_fractional_penalty(128)
+        @test Dict(plain.g[plain_c]) == Dict(expanded.g[expanded_c])
+        @test length(plain.g[plain_c]) == 3
+        expected_gap = PBO.relaxedgcd([0.1, 0.3, 0.7]; tol = 1e-6)
+
+        for (model, c) in ((plain, plain_c), (expanded, expanded_c))
+            metadata = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+            inferred = only(metadata["inferred_penalties"]["constraints"])
+            applied = only(metadata["applied_penalties"]["constraints"])
+            @test inferred["selected_policy"] == "UBPositivePenalty"
+            @test metadata["fallback_count"] == 0
+            @test inferred["epsilon_source"] == applied["epsilon_source"] == "pbo_mingap"
+            @test inferred["epsilon"] == applied["epsilon"] == expected_gap
+            @test inferred["penalty"] ==
+                  MOI.get(model, Attributes.ConstraintEncodingPenalty(), c) ==
+                  5.0 / expected_gap
+        end
+
+        default, default_c = compile_fractional_penalty(128; stable = false)
+        default_metadata = MOI.get(default, Attributes.PenaltyPolicyMetadata())
+        inferred = only(default_metadata["inferred_penalties"]["constraints"])
+        @test inferred["epsilon"] == PBO.mingap(default.g[default_c])
+
+        incumbent, c = _fractional_gap_penalty_test_model(;
+            policy = Attributes.ObjectiveRangePenalty((0,)),
+            stable = true,
+        )
+        metadata = MOI.get(incumbent, Attributes.PenaltyPolicyMetadata())
+        @test metadata["incumbent"]["used"] === true
+        @test metadata["sufficient_bound"]["certified"] === true
+        @test only(metadata["applied_penalties"]["constraints"])["epsilon"] == 0.5
+        @test MOI.get(incumbent, Attributes.ConstraintEncodingPenalty(), c) == 2.0
+
+        for T in (Float32, BigFloat)
+            model = ToQUBO.Optimizer{T}()
+            MOI.set(model, Attributes.StableCompilation(), true)
+            penalty = PBO.PBF{VI,T}()
+            penalty[VI(1)] = T(-1 // 4)
+            @test ToQUBO.Compiler._positive_penalty_gap(model, penalty) ==
+                  (T(-1 // 4), "pbo_mingap")
+            penalty[VI(2)] = T(1 // 2)
+            penalty[nothing] = T(1 // 8)
+            epsilon, source = ToQUBO.Compiler._positive_penalty_gap(model, penalty)
+            @test epsilon isa T && epsilon == T(1 // 8)
+            @test source == "pbo_mingap"
+        end
+
+        penalty = PBO.PBF{VI,Float64}()
+        penalty[VI(1)] = -Inf
+        @test ToQUBO.Compiler._positive_penalty_gap(plain, penalty) ==
+              (PBO.mingap(penalty), "pbo_mingap")
+    end
 
     return nothing
 end
@@ -1760,6 +1852,7 @@ function test_compiler_penalties()
         test_compiler_penalty_default_policy()
         test_compiler_legacy_penalty_policy()
         test_compiler_fractional_penalty_gap_metadata()
+        test_compiler_stable_fractional_penalty_gap()
         test_compiler_penalty_policy_fallback_metadata()
         test_compiler_penalty_scale_and_offset()
         test_compiler_applied_penalty_metadata()

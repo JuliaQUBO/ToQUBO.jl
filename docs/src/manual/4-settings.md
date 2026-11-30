@@ -116,6 +116,12 @@ sources, and any fallback reasons are exposed through
 [`ToQUBO.Attributes.PenaltyPolicyMetadata`](@ref) and the `"penalty_policy"`
 field in reformulation metadata.
 
+With [`ToQUBO.Attributes.StableCompilation`](@ref), ToQUBO estimates a
+fractional gap from finite floating-point coefficients in sorted numerical
+order, including the constant coefficient. The PBO relaxed GCD uses its
+usual tolerance of `1e-6` and provides an estimate. The exact certification checks
+still determine whether the estimated gap supports a sufficient bound.
+
 The precedence is:
 
 1. Explicit hints such as
