@@ -317,6 +317,18 @@ function test_compiler_exact_certification_fast_paths()
                     p = PBO.PBF{V,Rational{Int},typeof(finite_only)}(finite_only)
                     @test_throws exception C._verify_penalty_scaling_exact(p, factor, "constraint", 7)
                 end
+
+                # The finite terms trigger different failures after narrowing the
+                # factor to a fixed-width rational.
+                unit, large = Int8(1) // Int8(1), typemax(Int8) // Int8(1)
+                forward, reverse = mixed_scaling_layouts(unit, large)
+                @test forward == reverse
+                @test first(values(forward)) != first(values(reverse))
+                for layout in (forward, reverse)
+                    p = PBO.PBF{V,Rational{Int8},typeof(layout)}(layout)
+                    @test C._verify_penalty_scaling_exact(p, 2 / 3, "constraint", 7) ==
+                        (false, "Scaled penalty term on constraint 7 lost precision or overflowed in floating-point arithmetic")
+                end
             end
         end
 

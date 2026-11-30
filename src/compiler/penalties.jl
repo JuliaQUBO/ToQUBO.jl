@@ -2049,14 +2049,16 @@ end
 _invalid_penalty_coefficient(kind, id) =
     (false, "Penalty polynomial coefficient on $(kind) $(id) is not finite")
 
+_inexact_penalty_product(kind, id) =
+    (false, "Scaled penalty term on $(kind) $(id) lost precision or overflowed in floating-point arithmetic")
+
 function _penalty_product_failure(terms, invalid_coefficient, kind, id)
     # Check for the higher-priority coefficient failure only when a product has
     # already failed. Successful exact-scaling checks keep their single pass.
     if any(term -> invalid_coefficient(last(term)), terms)
         return _invalid_penalty_coefficient(kind, id)
     end
-    return false,
-        "Scaled penalty term on $(kind) $(id) lost precision or overflowed in floating-point arithmetic"
+    return _inexact_penalty_product(kind, id)
 end
 
 function _verify_penalty_scaling_exact(
@@ -2096,11 +2098,23 @@ function _verify_penalty_scaling_exact(
             end
         end
     catch err
-        # Fixed-width arithmetic can throw before reaching a bad coefficient.
-        # Preserve the exception when there is no higher-priority diagnostic.
+        # Fixed-width arithmetic can throw before reaching an invalid coefficient
+        # or an inexact product. Either diagnostic takes priority over the exception.
         err isa Union{InexactError,OverflowError} || rethrow()
-        any(term -> invalid_coefficient(last(term)), p) || rethrow()
-        return _invalid_penalty_coefficient(kind, id)
+        any(term -> invalid_coefficient(last(term)), p) &&
+            return _invalid_penalty_coefficient(kind, id)
+        for (_, c) in p
+            prod_t = try
+                T(coeff) * c
+            catch product_error
+                product_error isa Union{InexactError,OverflowError} || rethrow()
+                continue
+            end
+            if !isfinite(prod_t) || _exact_rational(prod_t) != coeff_q * _exact_rational(c)
+                return _inexact_penalty_product(kind, id)
+            end
+        end
+        rethrow()
     end
 
     return true, nothing
