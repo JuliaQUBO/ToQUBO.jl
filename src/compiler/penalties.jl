@@ -3039,16 +3039,21 @@ function _objective_range_penalty_factor(
     return scale * sign * ((range + offset) / ϵ)
 end
 
+# Sort a copy so both heuristic sums see the same monomial order across PBF
+# dictionary layouts. PBO compares terms by degree and then by variable.
+_ordered_heuristic_terms(f::PBO.PBF) = sort!(collect(f); by = first, lt = PBO.varlt)
+
 # One-flip change bounds of a pseudo-Boolean function (Ayodele 2022,
 # arXiv:2206.11040, Eq. 14 generalized to arbitrary degree): every monomial is
 # credited to each variable it contains, so `increase[v]`/`decrease[v]` bound
 # the objective gain/loss of flipping `v` with all other variables free.
-function _flip_values(f::PBO.PBF{VI,T}) where {T}
+_flip_values(f::PBO.PBF{VI,T}) where {T} = _flip_values(_ordered_heuristic_terms(f), T)
+
+function _flip_values(terms, ::Type{T}) where {T}
     increase = Dict{VI,T}()
     decrease = Dict{VI,T}()
 
-    # Slot order equals PBF iteration order, so floating-point sums are unchanged.
-    for (ω, c) in _term_slots(f)
+    for (ω, c) in terms
         isempty(ω) && continue
 
         if length(ω) == 1
@@ -3083,12 +3088,13 @@ function _min_positive_flip(p::PBO.PBF{VI,T}) where {T}
 end
 
 function _objective_penalty_scan(f::PBO.PBF{VI,T}) where {T}
+    terms = _ordered_heuristic_terms(f)
     coefficient_sum = zero(T)
     has_negative = false
     max_coefficient = typemin(T)
     term_count = 0
 
-    for (ω, c) in _term_slots(f)
+    for (ω, c) in terms
         isempty(ω) && continue
 
         term_count += 1
@@ -3097,7 +3103,7 @@ function _objective_penalty_scan(f::PBO.PBF{VI,T}) where {T}
         max_coefficient = max(max_coefficient, c)
     end
 
-    increase, decrease = _flip_values(f)
+    increase, decrease = _flip_values(terms, T)
     vlm = typemin(T)
 
     for w in Iterators.flatten((values(increase), values(decrease)))
@@ -3629,7 +3635,11 @@ function penalties!(model::Virtual.Model{T}, arch::AbstractArchitecture) where {
     σ = MOI.get(model, MOI.ObjectiveSense()) === MOI.MAX_SENSE ? -1 : 1
 
     δ = PBO.maxgap(model.f)
-    scan = _objective_penalty_scan(model.f)
+    scan = if Attributes.penalty_policy(model) isa _HEURISTIC_PENALTY_POLICIES
+        _objective_penalty_scan(model.f)
+    else
+        nothing
+    end
     context = _penalty_context(model, arch)
 
     for (ci, g) in _ordered_pairs(model.g)

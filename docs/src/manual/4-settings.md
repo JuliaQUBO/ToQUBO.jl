@@ -237,6 +237,10 @@ change), ToQUBO falls back to [`ToQUBO.Attributes.LegacyPenalty`](@ref) for
 that coefficient and records the reason in
 [`ToQUBO.Attributes.PenaltyPolicyMetadata`](@ref).
 
+The heuristic sums traverse compiled monomials in pseudo-Boolean term order.
+They use the model's coefficient type, so floating-point rounding still
+applies. The order is independent of how the same term map was stored.
+
 ```@docs
 ToQUBO.Attributes.UBPositivePenalty
 ToQUBO.Attributes.MaxCoefficientPenalty
