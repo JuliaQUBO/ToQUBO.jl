@@ -18,8 +18,9 @@ ToQUBO.Attributes.ErrorInfeasibleConstraints
 ```
 
 Finite affine inequalities get an exact check when the compiled residual
-appears redundant or its bound is close to zero after cancellation. If the
-original inequality still has a positive violation bound, ToQUBO can cap
+appears redundant or its bound is close to zero after cancellation. The
+exact result determines omission when the rounded classification is in
+dispute. If the original inequality has a positive violation bound, ToQUBO can cap
 coefficients in an equivalent Boolean covering inequality before applying
 the quadratic penalty. The cap preserves the feasible Boolean assignments.
 Recovery verifies that the selected slack encoding covers the required

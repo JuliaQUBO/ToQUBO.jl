@@ -396,6 +396,22 @@ function test_compiler_affine_inequality_bound_rounding()
         @test isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
         @test MOI.get(model, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]["certified"]
 
+        for (weights, offset, set) in (
+            ([large, 6.0, 6.0], -(large + 12), MOI.LessThan(0.0)),
+            ([-large, -6.0, -6.0], large + 12, MOI.GreaterThan(0.0)),
+        )
+            model, ci = fixture(weights, offset, set)
+            MOI.optimize!(model)
+            @test isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+            @test MOI.get(model, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]["certified"]
+            target = MOI.get(model, Attributes.TargetModel())
+            @test MOI.get(target, MOI.NumberOfVariables()) == 3
+
+            retained, _ = fixture(weights, offset, set; ignore = false)
+            @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(retained)
+            @test MOI.get(retained, MOI.RawStatusString()) == "Unrepresentable affine inequality"
+        end
+
         # The other endpoint controls the linear shortcut for a lower bound.
         model, ci = fixture([1.0, large], -large, MOI.GreaterThan(0.0))
         MOI.optimize!(model)
@@ -422,6 +438,19 @@ function test_compiler_affine_inequality_bound_rounding()
         model, ci = fixture([1.0, large], -large, MOI.LessThan(0.0); slack_bits = 1)
         check_only_all_ones_is_forbidden(model, ci, 2)
 
+        model, ci = fixture([1.0, large], -large, MOI.LessThan(0.0))
+        MOI.set(model, Attributes.SlackVariableEncodingMethod(), ci, Encoding.DomainWall())
+        MOI.optimize!(model)
+        target = MOI.get(model, Attributes.TargetModel())
+        n_target = MOI.get(target, MOI.NumberOfVariables())
+        @test n_target == 3
+        if n_target <= 3
+            entries = _enumerate_compiled_hamiltonian(model)
+            @test Set(e.decoded for e in entries if e.zero_penalty) ==
+                  Set([(0, 0), (0, 1), (1, 0)])
+            @test minimum(e.energy for e in entries) == -1
+        end
+
         # One real slack bit cannot represent the intermediate lattice value.
         model, _ = fixture([large, 1.0, 1.0], -large, MOI.LessThan(1.0); slack_bits = 1)
         @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
@@ -431,6 +460,7 @@ function test_compiler_affine_inequality_bound_rounding()
             ([1.0, large], -large, Attributes.UnbalancedPenalty()),
             ([1.0, large, 2.0^-500], -large, nothing),
             ([2.0^52, 2.0^106, 1.0], -2.0^106, nothing),
+            ([2.0^120, 2.0^63 - 1024.0, 1023.0, 1.0], -2.0^120, nothing),
         )
             model, _ = fixture(weights, offset, MOI.LessThan(0.0); penalty_method = method)
             @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)

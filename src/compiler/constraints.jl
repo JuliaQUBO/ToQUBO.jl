@@ -199,19 +199,32 @@ function _prepare_affine_inequality(
         lower_q, upper_q = s isa LT{T} ? (l_q, u_q) : (-u_q, -l_q)
         if upper_q > 0
             q = _recover_affine_inequality(raw_q, s, lower_q, upper_q)
-            if discretize
-                q = q / _pbf_all_coeff_gcd(q)
-            end
-            return _materialize_affine_inequality(T, q)
+        elseif _affine_bound_is_redundant(bounds, s)
+            return (; g, bounds, recovered = nothing)
+        elseif Attributes.ignore_feasible_constraints(model)
+            # The exact source proves this row redundant. The rounded
+            # residual is not needed for omission or for a penalty.
+            return _materialize_affine_inequality(T, PBO.PBF{VI,Rational{BigInt}}())
+        else
+            # Retain a genuinely redundant row if requested, but use its
+            # exact residual rather than the disputed rounded coefficients.
+            q = raw_q
         end
+        if discretize && !isempty(q)
+            q = q / _pbf_all_coeff_gcd(q)
+        end
+        return _materialize_affine_inequality(T, q)
     end
     return (; g, bounds, recovered = nothing)
 end
 
+function _affine_bound_is_redundant((l, u), s)
+    return s isa LT ? u <= zero(u) : l >= zero(l)
+end
+
 function _check_affine_inequality_bound(g::PBO.PBF{VI,T}, bounds, s, check_near) where {T}
     l, u = bounds
-    redundant = s isa LT{T} ? u <= zero(T) : l >= zero(T)
-    redundant && return true
+    _affine_bound_is_redundant(bounds, s) && return true
     (check_near && T <: AbstractFloat) || return false
 
     # Either endpoint can select an incorrect shortcut after cancellation.
@@ -330,7 +343,8 @@ function _square_affine_inequality(model, ci, g, recovered, slack, s)
     p = g^2
     if !isnothing(recovered)
         slack_q = _pbf_to_rational(Virtual.expansion(slack))
-        if isnothing(slack_q) || !isnothing(Virtual.penaltyfn(slack)) ||
+        slack_penalty = Virtual.penaltyfn(slack)
+        if isnothing(slack_q) || (!isnothing(slack_penalty) && !isempty(slack_penalty)) ||
            !_covers_affine_slack(slack_q, recovered, s)
             _affine_inequality_precision_error!(
                 model, ci, "The selected slack encoding does not certify coverage of the recovered residual.",
@@ -563,10 +577,9 @@ function _affine_inequality_penalty(
     l, u = residual.bounds
     less_than = s isa LT{T}
     op, rhs = less_than ? ("<=", s.upper) : (">=", s.lower)
-    redundant = less_than ? u <= zero(T) : l >= zero(T)
     infeasible = less_than ? l > zero(T) : u < zero(T)
 
-    if redundant
+    if _affine_bound_is_redundant(residual.bounds, s)
         if _handle_feasible_constraint(model, _constraint_message("Always-feasible", f, op, rhs))
             return nothing
         end
@@ -589,10 +602,19 @@ function _affine_inequality_penalty(
     end
 
     S = (zero(T), less_than ? abs(l) : abs(u))
-    z = if Attributes.discretize(model)
-        variable_ℤ!(model, ci, S)
-    else
-        variable_ℝ!(model, ci, S)
+    z = try
+        if Attributes.discretize(model)
+            variable_ℤ!(model, ci, S)
+        else
+            variable_ℝ!(model, ci, S)
+        end
+    catch err
+        if isnothing(residual.recovered) || !(err isa Union{InexactError,OverflowError,DomainError})
+            rethrow()
+        end
+        _affine_inequality_precision_error!(
+            model, ci, "The selected slack encoding cannot represent $(S). $(sprint(showerror, err))",
+        )
     end
 
     for (term, coefficient) in Virtual.expansion(z)
