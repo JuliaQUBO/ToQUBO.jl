@@ -575,9 +575,16 @@ function test_compiler_affine_inequality_bound_rounding()
         # Without discretization the odd coefficient factor is still present
         # when squaring, despite the small span in GCD-normalized units.
         c = 2.0^26 + 1
-        model, _ = fixture([c, 2c], -3c, MOI.LessThan(0.0); ignore = false, slack_bits = 2)
-        @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
-        @test MOI.get(model, MOI.RawStatusString()) == "Unrepresentable affine inequality"
+        for (weights, constant, bits) in (
+            ([c, 2c], -3c, 2),
+            ([2.0^600], -2.0^600, 1),
+        )
+            model, _ = fixture(
+                weights, constant, MOI.LessThan(0.0); ignore = false, slack_bits = bits,
+            )
+            @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+            @test MOI.get(model, MOI.RawStatusString()) == "Unrepresentable affine inequality"
+        end
 
         # One real slack bit cannot represent the intermediate lattice value.
         model, _ = fixture([large, 1.0, 1.0], -large, MOI.LessThan(1.0); slack_bits = 1)

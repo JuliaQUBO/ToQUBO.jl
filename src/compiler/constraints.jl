@@ -258,7 +258,13 @@ function _affine_square_needs_check(::Type{T}, q, l, u, discretize) where {T}
     # factor in the integer significands is still present when squaring.
     unit = discretize ? step :
            (BigInt(1) << trailing_zeros(numerator(step))) // denominator(step)
-    return abs(l) + abs(u) >= unit * (BigInt(1) << (precision(T) ÷ 2))
+    span = abs(l) + abs(u)
+    span >= unit * (BigInt(1) << (precision(T) ÷ 2)) && return true
+    discretize && return false
+
+    # Power-of-two coefficients can fit the significand yet square outside
+    # the exponent range when the original scale is kept.
+    return !isfinite(T(span)^2) || iszero(T(unit)^2)
 end
 
 function _affine_bound_is_redundant((l, u), s)
