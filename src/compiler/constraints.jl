@@ -175,22 +175,24 @@ function _inequality_residual(
     arch::AbstractArchitecture;
     quadratic = true,
 ) where {T}
-    g = _parse(model, f, s, arch)
+    g, lost = f isa SAF{T} ? _parse_affine_inequality(model, f, s) :
+              (_parse(model, f, s, arch), false)
     discretize = Attributes.discretize(model)
     discretize && _discretize!(g)
     bounds = PBO.bounds(g)
 
     if f isa SAF{T}
-        return _prepare_affine_inequality(model, f, s, g, bounds, discretize; quadratic)
+        return _prepare_affine_inequality(model, f, s, g, bounds, discretize, lost; quadratic)
     end
     return (; g, bounds, recovered = nothing)
 end
 
 function _prepare_affine_inequality(
-    model::Virtual.Model{T}, f, s, g, bounds, discretize; quadratic = true,
+    model::Virtual.Model{T}, f, s, g, bounds, discretize, lost; quadratic = true,
 ) where {T}
     redundant = _affine_bound_is_redundant(bounds, s)
-    if !(redundant || _affine_bound_near_zero(g, bounds))
+    infeasible = _affine_bound_is_infeasible(bounds, s)
+    if !(redundant || infeasible || lost || _affine_bound_near_zero(g, bounds))
         return (; g, bounds, recovered = nothing)
     end
     ignore = Attributes.ignore_feasible_constraints(model)
@@ -208,7 +210,12 @@ function _prepare_affine_inequality(
     if upper_q > 0
         if !quadratic
             # These methods depend on the original residual magnitude.
-            redundant && return nothing
+            (redundant || (infeasible && lower_q <= 0)) && return nothing
+            return (; g, bounds, recovered = nothing)
+        end
+        if !redundant && !(infeasible && lower_q <= 0) &&
+           (!discretize || !_affine_square_needs_check(T, raw_q, l_q, u_q, discretize)) &&
+           _matches_exact_affine_bounds(g, bounds, raw_q)
             return (; g, bounds, recovered = nothing)
         end
         q = _recover_affine_inequality(raw_q, s, lower_q, upper_q)
@@ -219,7 +226,7 @@ function _prepare_affine_inequality(
         # The exact source proves this row redundant. The rounded
         # residual is not needed for omission or for a penalty.
         return _materialize_affine_inequality(T, PBO.PBF{VI,Rational{BigInt}}())
-    elseif redundant && !(quadratic && _retained_affine_square_needs_check(T, raw_q, l_q, u_q))
+    elseif redundant && !(quadratic && _affine_square_needs_check(T, raw_q, l_q, u_q, discretize))
         return (; g, bounds, recovered = nothing)
     else
         # Retain a genuinely redundant row if requested. For quadratic
@@ -233,20 +240,33 @@ function _prepare_affine_inequality(
     return _materialize_affine_inequality(T, q)
 end
 
-function _retained_affine_square_needs_check(::Type{T}, q, l, u) where {T}
+function _matches_exact_affine_bounds(g, (l, u), raw_q)
+    g_q = _pbf_to_rational(g)
+    if isnothing(g_q) || !_is_positive_rational_multiple(g_q, raw_q)
+        return false
+    end
+    l_q, u_q = _pbf_bounds_rational(g_q)
+    return _exact_rational(l) == l_q && _exact_rational(u) == u_q
+end
+
+function _affine_square_needs_check(::Type{T}, q, l, u, discretize) where {T}
     T <: AbstractFloat || return false
     step = _pbf_all_coeff_gcd(q)
     iszero(step) && return false
 
-    # A redundant row retained by request still goes through the slack
-    # square. Check it when its range in lattice units can square beyond
-    # the coefficient type's consecutive integers.
-    span = abs(l) + abs(u)
-    return span >= step * (BigInt(1) << (precision(T) ÷ 2))
+    # Discretization divides out the common step. Otherwise any odd
+    # factor in the integer significands is still present when squaring.
+    unit = discretize ? step :
+           (BigInt(1) << trailing_zeros(numerator(step))) // denominator(step)
+    return abs(l) + abs(u) >= unit * (BigInt(1) << (precision(T) ÷ 2))
 end
 
 function _affine_bound_is_redundant((l, u), s)
     return s isa LT ? u <= zero(u) : l >= zero(l)
+end
+
+function _affine_bound_is_infeasible((l, u), s)
+    return s isa LT ? l > zero(l) : u < zero(u)
 end
 
 function _prove_binary_affine_redundancy(model::Virtual.Model{T}, f::SAF{T}, s) where {T}
@@ -354,7 +374,7 @@ function _checked_affine_inequality(model, ci, f, s, arch)
     if isnothing(residual)
         reason = quadratic ?
                  "The recovered residual or its bounds cannot be represented exactly." :
-                 "The rounded bound reports redundancy and recovery requires a quadratic penalty."
+                 "The rounded bound changes the constraint classification and recovery requires a quadratic penalty."
         _affine_inequality_precision_error!(model, ci, reason)
     end
     return residual
@@ -621,13 +641,11 @@ function _affine_inequality_penalty(
     l, u = residual.bounds
     less_than = s isa LT{T}
     op, rhs = less_than ? ("<=", s.upper) : (">=", s.lower)
-    infeasible = less_than ? l > zero(T) : u < zero(T)
-
     if _affine_bound_is_redundant(residual.bounds, s)
         if _handle_feasible_constraint(model, _constraint_message("Always-feasible", f, op, rhs))
             return nothing
         end
-    elseif infeasible
+    elseif _affine_bound_is_infeasible(residual.bounds, s)
         _handle_infeasible_constraint(
             model, context, _constraint_message("Infeasible", f, op, rhs),
         )

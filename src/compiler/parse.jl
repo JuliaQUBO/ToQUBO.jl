@@ -32,23 +32,50 @@ function parse!(
     f::SAF{T},
     ::AbstractArchitecture,
 ) where {T}
-    Base.empty!(g)
+    _parse_affine!(model, g, f, Val(false))
+    return nothing
+end
 
+@inline function _affine_addend_lost(a, b, total)
+    return isfinite(total) && ((!iszero(a) && total == b) || (!iszero(b) && total == a))
+end
+
+function _parse_affine!(
+    model::Virtual.Model{T}, g::PBO.PBF{VI,T}, f::SAF{T}, ::Val{Track},
+) where {T,Track}
+    Base.empty!(g)
     sizehint!(g, length(f.terms) + 1)
+    lost = false
 
     for a in f.terms
         c = a.coefficient
-        x = a.variable
-        v = model.source[x]
-
-        for (ω, d) in Virtual.expansion(v)
-            g[ω] += c * d
+        for (term, weight) in Virtual.expansion(model.source[a.variable])
+            old = g[term]
+            part = c * weight
+            total = old + part
+            if Track && !lost
+                lost = _affine_addend_lost(old, part, total) ||
+                       (iszero(part) && !iszero(c) && !iszero(weight))
+            end
+            g[term] = total
         end
     end
 
-    g[nothing] += f.constant
+    old = g[nothing]
+    total = old + f.constant
+    g[nothing] = total
+    return lost || (Track && _affine_addend_lost(old, f.constant, total))
+end
 
-    return nothing
+function _parse_affine_inequality(model::Virtual.Model{T}, f::SAF{T}, s) where {T}
+    g = PBO.PBF{VI,T}()
+    track = T <: Base.IEEEFloat
+    lost = _parse_affine!(model, g, f, Val(track))
+    rhs = s isa LT{T} ? s.upper : s.lower
+    old = g[nothing]
+    total = old - rhs
+    g[nothing] = total
+    return g, lost || (track && _affine_addend_lost(old, -rhs, total))
 end
 
 function parse!(

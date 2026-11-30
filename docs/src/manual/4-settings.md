@@ -17,18 +17,19 @@ ToQUBO.Attributes.IgnoreFeasibleConstraints
 ToQUBO.Attributes.ErrorInfeasibleConstraints
 ```
 
-Finite affine inequalities get an exact check when the compiled residual
-appears redundant or its bound is close to zero after cancellation. The
-exact result determines omission when the rounded classification is in
-dispute. If the original inequality has a positive violation bound, ToQUBO can cap
-coefficients in an equivalent Boolean covering inequality before applying
-the quadratic penalty. The cap preserves the feasible Boolean assignments.
-Recovery verifies that the selected slack encoding covers the required
-residual values and that the coefficients of the recovered penalty are
-representable. This verification also applies to a redundant row kept by
-request when its scale can make the original squared penalty inexact. A
-failed check reports a compilation error. Nonquadratic methods also report
-an error if the rounded bound would incorrectly classify the row as redundant.
+ToQUBO checks finite affine inequalities in exact arithmetic when a
+bound suggests redundancy or infeasibility, comes close to zero after
+cancellation, or an IEEE floating-point operation loses an entire term
+during parsing. If the rounded bound is in dispute, the exact source
+determines the feasibility classification. To recover a quadratic
+penalty, ToQUBO can cap coefficients in an equivalent Boolean covering
+inequality, preserving the feasible Boolean assignments.
+
+Recovery verifies the slack range and the representability of the penalty.
+The same checks apply if a redundant row is retained and its coefficient
+scale makes square rounding possible. A failed check reports a compilation
+error. For nonquadratic methods, the original residual magnitude is kept
+and a misleading redundancy or infeasibility classification raises an error.
 
 ## Solve-Result Feasibility
 

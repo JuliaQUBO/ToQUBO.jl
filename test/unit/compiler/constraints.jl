@@ -438,6 +438,47 @@ function test_compiler_affine_inequality_bound_rounding()
         MOI.optimize!(model)
         @test isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
 
+        # The affine parser can lose a constant before the bound is computed.
+        # Here the rounded residual has a clearly positive upper endpoint.
+        model, ci = fixture([28.0, large], 1.0, MOI.LessThan(large))
+        MOI.optimize!(model)
+        @test MOI.get(model, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]["certified"]
+        target = MOI.get(model, Attributes.TargetModel())
+        n_target = MOI.get(target, MOI.NumberOfVariables())
+        @test n_target <= 7
+        if n_target <= 7
+            entries = _enumerate_compiled_hamiltonian(model)
+            @test Set(e.decoded for e in entries if e.zero_penalty) == Set([(0, 0), (1, 0)])
+            @test minimum(e.energy for e in entries) == -1
+        end
+
+        shifted = ToQUBO.Optimizer{Float64}()
+        y, _ = MOI.add_constrained_variable(shifted, MOI.Integer())
+        MOI.add_constraint(shifted, y, MOI.Interval(1.0, 2.0))
+        row = MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, y)], large)
+        MOI.add_constraint(shifted, row, MOI.LessThan(large))
+        MOI.set(shifted, Attributes.ErrorInfeasibleConstraints(), true)
+        MOI.set(shifted, Attributes.Warnings(), false)
+        @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(shifted)
+        @test MOI.get(shifted, Attributes.CompilationStatus()) == MOI.INFEASIBLE
+
+        # The lower endpoint can also round across zero. A nonquadratic
+        # method must never turn that numerical uncertainty into infeasibility.
+        for order in (1:5, 5:-1:1)
+            model, _ = fixture(
+                [-large, -1.0, -1.0, -1.0, -1.0], large + 4, MOI.LessThan(0.0);
+                order, penalty_method = Attributes.UnbalancedPenalty(),
+            )
+            MOI.set(model, Attributes.ErrorInfeasibleConstraints(), true)
+            try
+                MOI.optimize!(model)
+                @test MOI.get(model, Attributes.CompilationStatus()) == MOI.LOCALLY_SOLVED
+            catch err
+                @test err isa ToQUBO.Compiler.CompilationError
+                @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+            end
+        end
+
         # The other endpoint controls the linear shortcut for a lower bound.
         model, ci = fixture([1.0, large], -large, MOI.GreaterThan(0.0))
         MOI.optimize!(model)
@@ -476,6 +517,18 @@ function test_compiler_affine_inequality_bound_rounding()
                   Set([(0, 0), (0, 1), (1, 0)])
             @test minimum(e.energy for e in entries) == -1
         end
+
+        # Approximate slack on an unaffected residual is still allowed.
+        model, ci = fixture([1.0, 1.0], 0.0, MOI.LessThan(prevfloat(2.0)); slack_bits = 2)
+        MOI.optimize!(model)
+        @test !isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+
+        # Without discretization the odd coefficient factor is still present
+        # when squaring, despite the small span in GCD-normalized units.
+        c = 2.0^26 + 1
+        model, _ = fixture([c, 2c], -3c, MOI.LessThan(0.0); ignore = false, slack_bits = 2)
+        @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+        @test MOI.get(model, MOI.RawStatusString()) == "Unrepresentable affine inequality"
 
         # One real slack bit cannot represent the intermediate lattice value.
         model, _ = fixture([large, 1.0, 1.0], -large, MOI.LessThan(1.0); slack_bits = 1)

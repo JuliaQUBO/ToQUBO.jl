@@ -817,11 +817,13 @@ function _is_exact_scalar_discretization(
     arch::AbstractArchitecture,
 )::Bool where {T}
     !Attributes.discretize(model) && return true
-    g_raw = _parse(model, f, s, arch)
+    is_affine_inequality = f isa SAF{T} && s isa Union{LT{T},GT{T}}
+    g_raw, lost = is_affine_inequality ? _parse_affine_inequality(model, f, s) :
+                  (_parse(model, f, s, arch), false)
     g_disc = copy(g_raw)
     _discretize!(g_disc)
-    if f isa SAF{T} && s isa Union{LT{T},GT{T}}
-        residual = _prepare_affine_inequality(model, f, s, g_disc, PBO.bounds(g_disc), true)
+    if is_affine_inequality
+        residual = _prepare_affine_inequality(model, f, s, g_disc, PBO.bounds(g_disc), true, lost)
         isnothing(residual) && return false
         !isnothing(residual.recovered) && return true
     end
