@@ -509,7 +509,7 @@ function _normalize_candidate_assignment(model::Virtual.Model{T}, raw) where {T}
         cand_t = Dict{VI,T}()
         cand_q = Dict{VI,Rational{BigInt}}()
 
-        for (k, v) in raw
+        for (k, v) in Attributes._incumbent_entries(raw)
             vi = if k isa VI
                 k
             elseif k isa Integer && !(k isa Bool)

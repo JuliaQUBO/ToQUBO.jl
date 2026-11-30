@@ -1448,6 +1448,90 @@ function test_compiler_incumbent_rejections_and_fallbacks()
         @test cached_meta["incumbent"]["status"] == "accepted"
         @test cached_meta["objective_bounds"]["range"] == 1.0
         @test MOI.get(cached, Attributes.ConstraintEncodingPenalty(), c_cached) == 2.0
+
+        for aliases in ((v1 => 0.0, v1.value => 1.0), (v1.value => 1.0, v1 => 0.0))
+            MOIU.reset_optimizer(cached)
+            conflicting = Base.ImmutableDict(Base.ImmutableDict{Any,Float64}(), aliases..., v2 => 1.0)
+            if use_policy_incumbent
+                MOI.set(cached, Attributes.PenaltyPolicy(), Attributes.ObjectiveRangePenalty(conflicting))
+            else
+                MOI.set(cached, Attributes.PenaltyIncumbent(), conflicting)
+            end
+            MOI.optimize!(cached)
+            copied_meta = MOI.get(cached, Attributes.PenaltyPolicyMetadata())
+            @test copied_meta["incumbent"]["status"] == "rejected"
+            @test copied_meta["incumbent"]["reason"] == "Candidate assignment contains duplicate variable keys"
+            @test MOI.get(cached, Attributes.ConstraintEncodingPenalty(), c_cached) == 102.0
+        end
+    end
+
+    return nothing
+end
+
+function test_compiler_incumbent_aliases_after_copy()
+    source, (x, y), constraint = _build_binary_equality_fixture()
+    duplicate = "Candidate assignment contains duplicate variable keys"
+    invalid = "Candidate assignment contains invalid or non-finite numeric values"
+
+    @testset "Incumbent aliases after model copy" begin
+        for (entries, reason) in (
+            ((x.value => 1.0, x => 0.0), duplicate),
+            ((x => 0.0, x.value => 1.0), duplicate),
+            ((x => 0.0, x.value => 0//1), nothing),
+            ((x.value => false, x => 0.0), invalid),
+            ((x => 0.0, x.value => false), invalid),
+        )
+            # The immutable dictionary lets the test explicitly reverse iteration order.
+            incumbent = Base.ImmutableDict(Base.ImmutableDict{Any,Any}(), entries..., y => 1.0)
+            for in_policy in (false, true)
+                model = ToQUBO.Optimizer{Float64}()
+                attr, value = if in_policy
+                    Attributes.PenaltyPolicy(), Attributes.ObjectiveRangePenalty(incumbent)
+                else
+                    Attributes.PenaltyIncumbent(), incumbent
+                end
+                MOI.set(model, attr, value)
+
+                for route in (:initial, :destination_attribute, :source_attribute)
+                    copy_source = source
+                    if route === :destination_attribute
+                        # Emptying keeps the optimizer attributes for the next remap.
+                        MOI.empty!(model)
+                    elseif route === :source_attribute
+                        copy_source = MOIU.UniversalFallback(MOIU.Model{Float64}())
+                        MOI.copy_to(copy_source, source)
+                        MOI.set(copy_source, attr, MOI.get(model, attr))
+                        model = ToQUBO.Optimizer{Float64}()
+                    end
+                    indices = MOI.copy_to(model, copy_source)
+                    copied_constraint = indices[constraint]
+                    copied_x, copied_y = indices[x], indices[y]
+                    MOI.optimize!(model)
+                    metadata = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+                    penalty = MOI.get(model, Attributes.ConstraintEncodingPenalty(), copied_constraint)
+                    if isnothing(reason)
+                        @test metadata["incumbent"]["status"] == "accepted"
+                        @test metadata["objective_bounds"]["source"] == "verified_incumbent_bounds"
+                        @test penalty == 2.0
+                        expected_incumbent = Dict(copied_x => 0.0, copied_y => 1.0)
+                        if in_policy
+                            policy = MOI.get(model, Attributes.PenaltyPolicy())
+                            @test policy.incumbent[copied_x] === 0.0
+                            @test policy == Attributes.ObjectiveRangePenalty(expected_incumbent)
+                        else
+                            mapped_incumbent = MOI.get(model, Attributes.PenaltyIncumbent())
+                            @test mapped_incumbent[copied_x] === 0.0
+                            @test mapped_incumbent == expected_incumbent
+                        end
+                    else
+                        @test metadata["incumbent"]["status"] == "rejected"
+                        @test metadata["incumbent"]["reason"] == reason
+                        @test metadata["objective_bounds"]["source"] == "compiled_pbf_bounds"
+                        @test penalty == 102.0
+                    end
+                end
+            end
+        end
     end
 
     return nothing
@@ -1689,6 +1773,7 @@ function test_compiler_penalties()
         test_compiler_incumbent_penalty_exact_fixture()
         test_compiler_incumbent_enumerated_variants()
         test_compiler_incumbent_rejections_and_fallbacks()
+        test_compiler_incumbent_aliases_after_copy()
         test_compiler_incumbent_revalidation_after_model_edits()
     end
 

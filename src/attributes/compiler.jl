@@ -222,33 +222,56 @@ function _map_incumbent_indices(::Any, incumbent::AbstractVector)
     return copy(incumbent)
 end
 
+# Keep the usual mapped dictionary view for attribute reads, while retaining the
+# displaced values for validation and any subsequent remap.
+struct _RemappedIncumbent <: AbstractDict{Any,Any}
+    values::Dict{Any,Any}
+    aliases::Vector{Pair{Any,Any}}
+end
+
+Base.get(incumbent::_RemappedIncumbent, key, default) = get(incumbent.values, key, default)
+Base.iterate(incumbent::_RemappedIncumbent, state...) = iterate(incumbent.values, state...)
+Base.length(incumbent::_RemappedIncumbent) = length(incumbent.values)
+
+_incumbent_entries(incumbent::AbstractDict) = incumbent
+function _incumbent_entries(incumbent::_RemappedIncumbent)
+    # Keep the same dictionary value when an already-mapped attribute is copied again.
+    return Iterators.flatten((incumbent.aliases, incumbent.values))
+end
+
+function _map_incumbent_key(index_map, key)
+    if key isa VI
+        return _apply_incumbent_index_map(index_map, key)
+    elseif key isa Integer && !(key isa Bool)
+        return _apply_incumbent_index_map(index_map, VI(Int(key)))
+    elseif !(key isa Number) && hasproperty(key, :index) && getproperty(key, :index) isa VI
+        vi = getproperty(key, :index)::VI
+        if hasproperty(key, :model)
+            jm = getproperty(key, :model)
+            moi_model = hasproperty(jm, :moi_backend) ? getproperty(jm, :moi_backend) : jm
+            if moi_model isa MOI.ModelLike && !MOI.is_valid(moi_model, vi)
+                return VI(-abs(vi.value) - 1)
+            end
+            return key
+        end
+        return _apply_incumbent_index_map(index_map, vi)
+    end
+    return key
+end
+
 function _map_incumbent_indices(index_map, incumbent::AbstractDict)
     mapped = Dict{Any,Any}()
+    aliases = Pair{Any,Any}[]
 
-    for (k, v) in incumbent
-        if k isa VI
-            mapped[_apply_incumbent_index_map(index_map, k)] = v
-        elseif k isa Integer && !(k isa Bool)
-            mapped[_apply_incumbent_index_map(index_map, VI(Int(k)))] = v
-        elseif !(k isa Number) && hasproperty(k, :index) && getproperty(k, :index) isa VI
-            vi = getproperty(k, :index)::VI
-            if hasproperty(k, :model)
-                jm = getproperty(k, :model)
-                moi_model = hasproperty(jm, :moi_backend) ? getproperty(jm, :moi_backend) : jm
-                if moi_model isa MOI.ModelLike && !MOI.is_valid(moi_model, vi)
-                    mapped[VI(-abs(vi.value) - 1)] = v
-                else
-                    mapped[k] = v
-                end
-                continue
-            end
-            mapped[_apply_incumbent_index_map(index_map, vi)] = v
-        else
-            mapped[k] = v
+    for (key, value) in _incumbent_entries(incumbent)
+        mapped_key = _map_incumbent_key(index_map, key)
+        if haskey(mapped, mapped_key)
+            push!(aliases, mapped_key => mapped[mapped_key])
         end
+        mapped[mapped_key] = value
     end
 
-    return mapped
+    return isempty(aliases) ? mapped : _RemappedIncumbent(mapped, aliases)
 end
 
 abstract type AutomaticPenaltyPolicy end
@@ -1460,6 +1483,11 @@ The candidate may be supplied as:
   or JuMP variable references,
 - an `AbstractVector` or `Tuple` ordered according to `ToQUBO.original_variables(model)`,
 - or `nothing` to clear the candidate.
+
+If different dictionary keys identify the same variable, their values must agree exactly.
+After a model copy, keys that map to the same index appear once in the dictionary
+view used by lookup, iteration, and equality. The compiler still validates every
+supplied value and reports a rejection in [`PenaltyPolicyMetadata`](@ref).
 
 On each compilation, ToQUBO independently validates that the candidate covers
 every source variable with finite values, satisfies every source constraint,
