@@ -148,7 +148,8 @@ or [`ToQUBO.Attributes.VariablePenaltyIncumbent`](@ref).
 When an incumbent dictionary has multiple errors, ToQUBO gives invalid keys
 the highest priority, followed by invalid numeric values, conflicting aliases
 for the same variable, unknown source variables, and missing source variables.
-Dictionary iteration order does not affect the diagnostic.
+An integer key outside the machine integer range is invalid. Dictionary
+iteration order does not affect the diagnostic.
 
 #### Finite-Domain Sufficient Condition and Limits
 

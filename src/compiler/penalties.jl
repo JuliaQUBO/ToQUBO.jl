@@ -516,7 +516,7 @@ function _normalize_candidate_assignment(model::Virtual.Model{T}, raw) where {T}
         for (k, v) in Attributes._incumbent_entries(raw)
             vi = if k isa VI
                 k
-            elseif k isa Integer && !(k isa Bool)
+            elseif Attributes._is_incumbent_integer_key(k)
                 VI(Int(k))
             elseif !(k isa Number) && hasproperty(k, :index) && getproperty(k, :index) isa VI
                 _resolve_jump_variable_key(model, k)

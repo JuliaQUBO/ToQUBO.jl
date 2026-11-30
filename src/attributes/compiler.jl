@@ -239,10 +239,13 @@ function _incumbent_entries(incumbent::_RemappedIncumbent)
     return Iterators.flatten((incumbent.aliases, incumbent.values))
 end
 
+_is_incumbent_integer_key(key) =
+    key isa Integer && !(key isa Bool) && typemin(Int) <= key <= typemax(Int)
+
 function _map_incumbent_key(index_map, key)
     if key isa VI
         return _apply_incumbent_index_map(index_map, key)
-    elseif key isa Integer && !(key isa Bool)
+    elseif _is_incumbent_integer_key(key)
         return _apply_incumbent_index_map(index_map, VI(Int(key)))
     elseif !(key isa Number) && hasproperty(key, :index) && getproperty(key, :index) isa VI
         vi = getproperty(key, :index)::VI
