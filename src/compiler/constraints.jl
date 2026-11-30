@@ -173,7 +173,7 @@ function _inequality_residual(
     f::Union{SAF{T},SQF{T},SNF},
     s::Union{LT{T},GT{T}},
     arch::AbstractArchitecture;
-    check_near = true,
+    quadratic = true,
 ) where {T}
     g = _parse(model, f, s, arch)
     discretize = Attributes.discretize(model)
@@ -181,51 +181,99 @@ function _inequality_residual(
     bounds = PBO.bounds(g)
 
     if f isa SAF{T}
-        return _prepare_affine_inequality(model, f, s, g, bounds, discretize; check_near)
+        return _prepare_affine_inequality(model, f, s, g, bounds, discretize; quadratic)
     end
     return (; g, bounds, recovered = nothing)
 end
 
 function _prepare_affine_inequality(
-    model::Virtual.Model{T}, f, s, g, bounds, discretize; check_near = true,
+    model::Virtual.Model{T}, f, s, g, bounds, discretize; quadratic = true,
 ) where {T}
-    if _check_affine_inequality_bound(g, bounds, s, check_near)
-        raw_q = _parse_set_exact_rational(model, f, s)
-        if isnothing(raw_q)
-            # In particular, an infinite set endpoint has no rational image.
-            return (; g, bounds, recovered = nothing)
-        end
-        l_q, u_q = _pbf_bounds_rational(raw_q)
-        lower_q, upper_q = s isa LT{T} ? (l_q, u_q) : (-u_q, -l_q)
-        if upper_q > 0
-            q = _recover_affine_inequality(raw_q, s, lower_q, upper_q)
-        elseif _affine_bound_is_redundant(bounds, s)
-            return (; g, bounds, recovered = nothing)
-        elseif Attributes.ignore_feasible_constraints(model)
-            # The exact source proves this row redundant. The rounded
-            # residual is not needed for omission or for a penalty.
-            return _materialize_affine_inequality(T, PBO.PBF{VI,Rational{BigInt}}())
-        else
-            # Retain a genuinely redundant row if requested, but use its
-            # exact residual rather than the disputed rounded coefficients.
-            q = raw_q
-        end
-        if discretize && !isempty(q)
-            q = q / _pbf_all_coeff_gcd(q)
-        end
-        return _materialize_affine_inequality(T, q)
+    redundant = _affine_bound_is_redundant(bounds, s)
+    if !(redundant || _affine_bound_near_zero(g, bounds))
+        return (; g, bounds, recovered = nothing)
     end
-    return (; g, bounds, recovered = nothing)
+    ignore = Attributes.ignore_feasible_constraints(model)
+    if redundant && ignore && _prove_binary_affine_redundancy(model, f, s)
+        return (; g, bounds, recovered = nothing)
+    end
+
+    raw_q = _parse_set_exact_rational(model, f, s)
+    if isnothing(raw_q)
+        # In particular, an infinite set endpoint has no rational image.
+        return (; g, bounds, recovered = nothing)
+    end
+    l_q, u_q = _pbf_bounds_rational(raw_q)
+    lower_q, upper_q = s isa LT{T} ? (l_q, u_q) : (-u_q, -l_q)
+    if upper_q > 0
+        if !quadratic
+            # These methods depend on the original residual magnitude.
+            redundant && return nothing
+            return (; g, bounds, recovered = nothing)
+        end
+        q = _recover_affine_inequality(raw_q, s, lower_q, upper_q)
+    elseif ignore
+        if redundant
+            return (; g, bounds, recovered = nothing)
+        end
+        # The exact source proves this row redundant. The rounded
+        # residual is not needed for omission or for a penalty.
+        return _materialize_affine_inequality(T, PBO.PBF{VI,Rational{BigInt}}())
+    elseif redundant && !(quadratic && _retained_affine_square_needs_check(T, raw_q, l_q, u_q))
+        return (; g, bounds, recovered = nothing)
+    else
+        # Retain a genuinely redundant row if requested. For quadratic
+        # penalties, verify its exact residual and the selected encoding.
+        quadratic || return (; g, bounds, recovered = nothing)
+        q = raw_q
+    end
+    if discretize && !isempty(q)
+        q = q / _pbf_all_coeff_gcd(q)
+    end
+    return _materialize_affine_inequality(T, q)
+end
+
+function _retained_affine_square_needs_check(::Type{T}, q, l, u) where {T}
+    T <: AbstractFloat || return false
+    step = _pbf_all_coeff_gcd(q)
+    iszero(step) && return false
+
+    # A redundant row retained by request still goes through the slack
+    # square. Check it when its range in lattice units can square beyond
+    # the coefficient type's consecutive integers.
+    span = abs(l) + abs(u)
+    return span >= step * (BigInt(1) << (precision(T) ÷ 2))
 end
 
 function _affine_bound_is_redundant((l, u), s)
     return s isa LT ? u <= zero(u) : l >= zero(l)
 end
 
-function _check_affine_inequality_bound(g::PBO.PBF{VI,T}, bounds, s, check_near) where {T}
-    l, u = bounds
-    _affine_bound_is_redundant(bounds, s) && return true
-    (check_near && T <: AbstractFloat) || return false
+function _prove_binary_affine_redundancy(model::Virtual.Model{T}, f::SAF{T}, s) where {T}
+    T <: _FastIEEE || return false
+    less_than = s isa LT{T}
+    rhs = less_than ? s.upper : s.lower
+    exact, endpoint = _ieee_int128_split(f.constant)
+    exact || return false
+    exact, rhs_int = _ieee_int128_split(rhs)
+    exact || return false
+
+    # Bound the original affine expression before subtracting the RHS.
+    # Each binary term contributes its own endpoint. This is conservative
+    # even when a source variable appears in more than one term.
+    for term in f.terms
+        _is_binary_source_variable(model, term.variable) || return false
+        exact, coefficient = _ieee_int128_split(term.coefficient)
+        exact || return false
+        part = less_than ? max(zero(Int128), coefficient) : min(zero(Int128), coefficient)
+        endpoint, overflow = Base.Checked.add_with_overflow(endpoint, part)
+        overflow && return false
+    end
+    return less_than ? endpoint <= rhs_int : endpoint >= rhs_int
+end
+
+function _affine_bound_near_zero(g::PBO.PBF{VI,T}, (l, u)) where {T}
+    T <: AbstractFloat || return false
 
     # Either endpoint can select an incorrect shortcut after cancellation.
     # Use a small endpoint relative to the opposing constant to trigger the
@@ -302,16 +350,12 @@ end
 
 function _checked_affine_inequality(model, ci, f, s, arch)
     quadratic = _is_quadratic_penalty(model, ci)
-    residual = _inequality_residual(model, f, s, arch; check_near = quadratic)
+    residual = _inequality_residual(model, f, s, arch; quadratic)
     if isnothing(residual)
-        _affine_inequality_precision_error!(
-            model, ci, "The recovered residual or its bounds cannot be represented exactly.",
-        )
-    end
-    if !isnothing(residual.recovered) && !quadratic
-        _affine_inequality_precision_error!(
-            model, ci, "The rounded bound reports redundancy and recovery requires a quadratic penalty.",
-        )
+        reason = quadratic ?
+                 "The recovered residual or its bounds cannot be represented exactly." :
+                 "The rounded bound reports redundancy and recovery requires a quadratic penalty."
+        _affine_inequality_precision_error!(model, ci, reason)
     end
     return residual
 end

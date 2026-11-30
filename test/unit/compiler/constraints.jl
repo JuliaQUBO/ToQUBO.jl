@@ -391,6 +391,23 @@ function test_compiler_affine_inequality_bound_rounding()
         model, ci = fixture([1.0, large], -large, MOI.LessThan(0.0); ignore = false)
         check_only_all_ones_is_forbidden(model, ci, 2)
 
+        # Exercise repeated terms before the MOI model canonicalizes them.
+        # The independent integer bound is inconclusive, so the rational
+        # fallback must combine the terms without rounding.
+        model, _ = fixture([1.0], 0.0, MOI.LessThan(0.0))
+        x = only(MOI.get(model, MOI.ListOfVariableIndices()))
+        arch = ToQUBO.Compiler.GenericArchitecture()
+        ToQUBO.Compiler.variables!(model, arch)
+        repeated = MOI.ScalarAffineFunction(
+            [MOI.ScalarAffineTerm(w, x) for w in (large, 1.0, -large)], 0.0,
+        )
+        required = ToQUBO.Compiler._inequality_residual(model, repeated, MOI.LessThan(0.0), arch)
+        @test !isnothing(required.recovered)
+        @test required.bounds == (0.0, 1.0)
+        redundant = ToQUBO.Compiler._inequality_residual(model, repeated, MOI.LessThan(1.0), arch)
+        @test isnothing(redundant.recovered)
+        @test redundant.bounds[2] <= 0
+
         model, ci = fixture([1.0, large], -large, MOI.LessThan(1.0))
         MOI.optimize!(model)
         @test isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
@@ -398,7 +415,9 @@ function test_compiler_affine_inequality_bound_rounding()
 
         for (weights, offset, set) in (
             ([large, 6.0, 6.0], -(large + 12), MOI.LessThan(0.0)),
+            ([6.0, large, 6.0], -(large + 12), MOI.LessThan(0.0)),
             ([-large, -6.0, -6.0], large + 12, MOI.GreaterThan(0.0)),
+            ([-6.0, -large, -6.0], large + 12, MOI.GreaterThan(0.0)),
         )
             model, ci = fixture(weights, offset, set)
             MOI.optimize!(model)
@@ -411,6 +430,13 @@ function test_compiler_affine_inequality_bound_rounding()
             @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(retained)
             @test MOI.get(retained, MOI.RawStatusString()) == "Unrepresentable affine inequality"
         end
+
+        model, ci = fixture(
+            [large, 6.0, 6.0], -(large + 12), MOI.LessThan(0.0);
+            penalty_method = Attributes.UnbalancedPenalty(),
+        )
+        MOI.optimize!(model)
+        @test isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
 
         # The other endpoint controls the linear shortcut for a lower bound.
         model, ci = fixture([1.0, large], -large, MOI.GreaterThan(0.0))

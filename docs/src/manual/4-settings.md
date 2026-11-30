@@ -25,9 +25,10 @@ coefficients in an equivalent Boolean covering inequality before applying
 the quadratic penalty. The cap preserves the feasible Boolean assignments.
 Recovery verifies that the selected slack encoding covers the required
 residual values and that the coefficients of the recovered penalty are
-representable. A failed check reports a compilation error. Nonquadratic
-methods also report an error if the original bound would incorrectly
-classify the row as redundant.
+representable. This verification also applies to a redundant row kept by
+request when its scale can make the original squared penalty inexact. A
+failed check reports a compilation error. Nonquadratic methods also report
+an error if the rounded bound would incorrectly classify the row as redundant.
 
 ## Solve-Result Feasibility
 
