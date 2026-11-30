@@ -2046,11 +2046,14 @@ function _certify_penalty_function_rational(
     return ϵ_q, nothing
 end
 
+_invalid_penalty_coefficient(kind, id) =
+    (false, "Penalty polynomial coefficient on $(kind) $(id) is not finite")
+
 function _penalty_product_failure(terms, invalid_coefficient, kind, id)
     # Check for the higher-priority coefficient failure only when a product has
     # already failed. Successful exact-scaling checks keep their single pass.
     if any(term -> invalid_coefficient(last(term)), terms)
-        return false, "Penalty polynomial coefficient on $(kind) $(id) is not finite"
+        return _invalid_penalty_coefficient(kind, id)
     end
     return false,
         "Scaled penalty term on $(kind) $(id) lost precision or overflowed in floating-point arithmetic"
@@ -2071,8 +2074,7 @@ function _verify_penalty_scaling_exact(
         # rational is unavailable, and T(coeff) == coeff here.
         terms = _term_slots(p)
         for (_, c) in terms
-            isfinite(c) ||
-                return false, "Penalty polynomial coefficient on $(kind) $(id) is not finite"
+            isfinite(c) || return _invalid_penalty_coefficient(kind, id)
             prod_t = coeff * c
             exact = _ieee_product_is_exact(coeff, c, prod_t)
             if isnothing(exact)
@@ -2083,14 +2085,22 @@ function _verify_penalty_scaling_exact(
         return true, nothing
     end
 
-    for (_, c) in p
-        cq = _exact_rational(c)
-        isnothing(cq) &&
-            return false, "Penalty polynomial coefficient on $(kind) $(id) is not finite"
-        prod_t = T(coeff) * c
-        if !isfinite(prod_t) || _exact_rational(prod_t) != coeff_q * cq
-            return _penalty_product_failure(p, c -> isnothing(_exact_rational(c)), kind, id)
+    invalid_coefficient(c) = isnothing(_exact_rational(c))
+    try
+        for (_, c) in p
+            cq = _exact_rational(c)
+            isnothing(cq) && return _invalid_penalty_coefficient(kind, id)
+            prod_t = T(coeff) * c
+            if !isfinite(prod_t) || _exact_rational(prod_t) != coeff_q * cq
+                return _penalty_product_failure(p, invalid_coefficient, kind, id)
+            end
         end
+    catch err
+        # Fixed-width arithmetic can throw before reaching a bad coefficient.
+        # Preserve the exception when there is no higher-priority diagnostic.
+        err isa Union{InexactError,OverflowError} || rethrow()
+        any(term -> invalid_coefficient(last(term)), p) || rethrow()
+        return _invalid_penalty_coefficient(kind, id)
     end
 
     return true, nothing

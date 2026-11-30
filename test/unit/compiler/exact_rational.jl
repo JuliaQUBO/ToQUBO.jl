@@ -274,16 +274,16 @@ function test_compiler_exact_certification_fast_paths()
             end
 
             # Equal polynomials with visibly different iteration orders.
-            function mixed_scaling_layouts()
+            function mixed_scaling_layouts(invalid, finite)
                 terms = [term((i,)) for i in 1:64]
                 for (i, a) in enumerate(terms), b in terms[(i + 1):end]
-                    forward = Dict(a => Inf, b => floatmax(Float64))
-                    reverse = Dict(b => floatmax(Float64), a => Inf)
+                    forward = Dict(a => invalid, b => finite)
+                    reverse = Dict(b => finite, a => invalid)
                     first(keys(forward)) != first(keys(reverse)) && return forward, reverse
                 end
                 error("Could not produce opposite term orders")
             end
-            forward, reverse = mixed_scaling_layouts()
+            forward, reverse = mixed_scaling_layouts(Inf, floatmax(Float64))
             @test forward == reverse
             @test first(values(forward)) != first(values(reverse))
             for layout in (forward, reverse)
@@ -294,6 +294,29 @@ function test_compiler_exact_certification_fast_paths()
                 end
                 @test C._verify_penalty_scaling_exact(p, Inf, "constraint", 7) ==
                       (false, "Applied penalty on constraint 7 is not finite in exact arithmetic")
+            end
+
+            @testset "Fixed-width rational scaling" begin
+                valid = Dict(term((1,)) => 1 // 3)
+                p = PBO.PBF{V,Rational{Int},typeof(valid)}(valid)
+                @test C._verify_penalty_scaling_exact(p, 2 // 3, "constraint", 7) == (true, nothing)
+
+                for (finite, factor, exception) in (
+                    (typemax(Int) // 1, 2 // 1, OverflowError),
+                    (1 // 1, 2.0^100, InexactError),
+                )
+                    forward, reverse = mixed_scaling_layouts(1 // 0, finite)
+                    @test forward == reverse
+                    @test first(values(forward)) != first(values(reverse))
+                    for layout in (forward, reverse)
+                        p = PBO.PBF{V,Rational{Int},typeof(layout)}(layout)
+                        @test C._verify_penalty_scaling_exact(p, factor, "constraint", 7) ==
+                              (false, "Penalty polynomial coefficient on constraint 7 is not finite")
+                    end
+                    finite_only = filter(term -> isfinite(last(term)), forward)
+                    p = PBO.PBF{V,Rational{Int},typeof(finite_only)}(finite_only)
+                    @test_throws exception C._verify_penalty_scaling_exact(p, factor, "constraint", 7)
+                end
             end
         end
 
