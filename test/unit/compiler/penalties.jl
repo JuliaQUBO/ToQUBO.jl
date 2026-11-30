@@ -239,7 +239,7 @@ function test_compiler_stable_fractional_penalty_gap()
         @test only(metadata["applied_penalties"]["constraints"])["epsilon"] == 0.5
         @test MOI.get(incumbent, Attributes.ConstraintEncodingPenalty(), c) == 2.0
 
-        for T in (Float32, BigFloat)
+        for T in (Float16, Float32, Float64, BigFloat)
             model = ToQUBO.Optimizer{T}()
             MOI.set(model, Attributes.StableCompilation(), true)
             penalty = PBO.PBF{VI,T}()
@@ -251,12 +251,49 @@ function test_compiler_stable_fractional_penalty_gap()
             epsilon, source = ToQUBO.Compiler._positive_penalty_gap(model, penalty)
             @test epsilon isa T && epsilon == T(1 // 8)
             @test source == "pbo_mingap"
+
+            nonfinite = PBO.PBF{VI,T}(VI(1) => T(-Inf))
+            @test ToQUBO.Compiler._positive_penalty_gap(model, nonfinite) ==
+                  (PBO.mingap(nonfinite; tol = T(1e-6)), "pbo_mingap")
+            nonfinite[VI(2)] = T(1 // 2)
+            @test ToQUBO.Compiler._positive_penalty_gap(model, nonfinite) ==
+                  (PBO.mingap(nonfinite; tol = T(1e-6)), "pbo_mingap")
         end
 
-        penalty = PBO.PBF{VI,Float64}()
-        penalty[VI(1)] = -Inf
-        @test ToQUBO.Compiler._positive_penalty_gap(plain, penalty) ==
-              (PBO.mingap(penalty), "pbo_mingap")
+        # PBO can overestimate the gap when a coefficient lies below its
+        # tolerance. That estimate must fail exact certification.
+        unsafe = ToQUBO.Optimizer{Float64}()
+        x, y = MOI.add_variables(unsafe, 2)
+        for v in (x, y)
+            MOI.add_constraint(unsafe, v, MOI.ZeroOne())
+        end
+        f = MOI.ScalarAffineFunction(
+            [MOI.ScalarAffineTerm(2.0^-26, x), MOI.ScalarAffineTerm(0.5, y)],
+            0.0,
+        )
+        c = MOI.add_constraint(unsafe, f, MOI.EqualTo(0.0))
+        MOI.set(unsafe, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+        MOI.set(
+            unsafe,
+            MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+            MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(-1.0, x)], 0.0),
+        )
+        MOI.set(unsafe, Attributes.StableCompilation(), true)
+        MOI.set(unsafe, Attributes.Discretize(), false)
+        MOI.set(unsafe, Attributes.PenaltyPolicy(), Attributes.ObjectiveRangePenalty((0, 0)))
+        for hint in (nothing, 4.0)
+            if !isnothing(hint)
+                MOI.set(unsafe, Attributes.ConstraintEncodingPenaltyHint(), c, hint)
+            end
+            MOI.optimize!(unsafe)
+            metadata = MOI.get(unsafe, Attributes.PenaltyPolicyMetadata())
+            applied = only(metadata["applied_penalties"]["constraints"])
+            @test applied["epsilon"] == 0.5
+            @test applied["source"] == (isnothing(hint) ? "inferred" : "explicit_hint")
+            @test metadata["incumbent"]["used"] === false
+            @test metadata["sufficient_bound"]["certified"] === false
+            @test occursin("exceeds certified minimum positive value", applied["reason"])
+        end
     end
 
     return nothing

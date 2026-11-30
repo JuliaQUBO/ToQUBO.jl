@@ -3222,11 +3222,17 @@ function _positive_penalty_gap(model::Virtual.Model, p::PBO.PBF{VI,T}) where {T}
         return one(T), "integer_valued_penalty"
     end
 
-    if Attributes.stable_compilation(model) && T <: AbstractFloat && all(isfinite, values(p))
-        # PBO's relaxed GCD is order-dependent. Keep its full coefficient
-        # input (including the constant term), but use a fixed fold order.
-        coefficients = sort!(collect(values(p)))
-        return PBO.relaxedgcd(coefficients; tol = T(1e-6)), "pbo_mingap"
+    if Attributes.stable_compilation(model) && T <: AbstractFloat
+        tol = T(1e-6)
+        if all(isfinite, values(p))
+            # PBO's relaxed GCD is order-dependent. Include the constant term
+            # and fix both the coefficient order and the reduction grouping.
+            coefficients = sort!(collect(values(p)))
+            gap = foldl((x, y) -> PBO.relaxedgcd(x, y; tol), coefficients)
+            return gap, "pbo_mingap"
+        end
+
+        return PBO.mingap(p; tol), "pbo_mingap"
     end
 
     return PBO.mingap(p), "pbo_mingap"
