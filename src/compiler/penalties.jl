@@ -508,7 +508,11 @@ function _normalize_candidate_assignment(model::Virtual.Model{T}, raw) where {T}
 
         cand_t = Dict{VI,T}()
         cand_q = Dict{VI,Rational{BigInt}}()
+        invalid_value = false
+        duplicate_key = false
 
+        # Report invalid keys first, then invalid values, conflicting aliases,
+        # unknown variables, and missing variables, regardless of iteration order.
         for (k, v) in Attributes._incumbent_entries(raw)
             vi = if k isa VI
                 k
@@ -522,16 +526,23 @@ function _normalize_candidate_assignment(model::Virtual.Model{T}, raw) where {T}
 
             vt, vq = _normalize_candidate_value(T, v)
             if isnothing(vq)
-                return nothing, nothing, "Candidate assignment contains invalid or non-finite numeric values"
+                invalid_value = true
+                continue
             end
 
             if haskey(cand_q, vi) && cand_q[vi] != vq
-                return nothing, nothing, "Candidate assignment contains duplicate variable keys"
+                duplicate_key = true
+                continue
             end
 
             cand_t[vi] = vt
             cand_q[vi] = vq
         end
+
+        invalid_value &&
+            return nothing, nothing, "Candidate assignment contains invalid or non-finite numeric values"
+        duplicate_key &&
+            return nothing, nothing, "Candidate assignment contains duplicate variable keys"
 
         for vi in keys(cand_q)
             if !(vi in source_set)
@@ -2035,6 +2046,16 @@ function _certify_penalty_function_rational(
     return ϵ_q, nothing
 end
 
+function _penalty_product_failure(terms, invalid_coefficient, kind, id)
+    # Check for the higher-priority coefficient failure only when a product has
+    # already failed. Successful exact-scaling checks keep their single pass.
+    if any(term -> invalid_coefficient(last(term)), terms)
+        return false, "Penalty polynomial coefficient on $(kind) $(id) is not finite"
+    end
+    return false,
+        "Scaled penalty term on $(kind) $(id) lost precision or overflowed in floating-point arithmetic"
+end
+
 function _verify_penalty_scaling_exact(
     p::PBO.PBF{VI,T},
     coeff,
@@ -2048,7 +2069,8 @@ function _verify_penalty_scaling_exact(
     if T <: _FastIEEE && coeff isa T
         # Same decisions as the loop below: c is non-finite exactly when its exact
         # rational is unavailable, and T(coeff) == coeff here.
-        for (_, c) in _term_slots(p)
+        terms = _term_slots(p)
+        for (_, c) in terms
             isfinite(c) ||
                 return false, "Penalty polynomial coefficient on $(kind) $(id) is not finite"
             prod_t = coeff * c
@@ -2056,8 +2078,7 @@ function _verify_penalty_scaling_exact(
             if isnothing(exact)
                 exact = isfinite(prod_t) && _exact_rational(prod_t) == coeff_q * _exact_rational(c)
             end
-            exact || return false,
-            "Scaled penalty term on $(kind) $(id) lost precision or overflowed in floating-point arithmetic"
+            exact || return _penalty_product_failure(terms, !isfinite, kind, id)
         end
         return true, nothing
     end
@@ -2068,8 +2089,7 @@ function _verify_penalty_scaling_exact(
             return false, "Penalty polynomial coefficient on $(kind) $(id) is not finite"
         prod_t = T(coeff) * c
         if !isfinite(prod_t) || _exact_rational(prod_t) != coeff_q * cq
-            return false,
-            "Scaled penalty term on $(kind) $(id) lost precision or overflowed in floating-point arithmetic"
+            return _penalty_product_failure(p, c -> isnothing(_exact_rational(c)), kind, id)
         end
     end
 

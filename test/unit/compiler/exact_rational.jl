@@ -162,16 +162,17 @@ function test_compiler_exact_assembly_arithmetic()
     end
 end
 
-# Reference copies of the released (v0.8.1) rational implementations. The exact
-# shortcuts must reach the same decisions and reasons, or fall back to them.
+# Rational reference implementations for the exact shortcuts. The scaling
+# reference checks coefficient validity before testing scaled products.
 function _reference_penalty_scaling(p, coeff, kind, id, T)
     C = ToQUBO.Compiler
     coeff_q = C._exact_rational(coeff)
     (isnothing(coeff) || !isfinite(coeff) || isnothing(coeff_q)) &&
         return false, "Applied penalty on $(kind) $(id) is not finite in exact arithmetic"
+    any(term -> isnothing(C._exact_rational(last(term))), p) &&
+        return false, "Penalty polynomial coefficient on $(kind) $(id) is not finite"
     for (_, c) in p
         cq = C._exact_rational(c)
-        isnothing(cq) && return false, "Penalty polynomial coefficient on $(kind) $(id) is not finite"
         prod_t = T(coeff) * c
         if !isfinite(prod_t) || C._exact_rational(prod_t) != coeff_q * cq
             return false,
@@ -270,6 +271,29 @@ function test_compiler_exact_certification_fast_paths()
                 factor = rand(rng, (T(2), T(3), T(0.1), T(2)^rand(rng, -200:200), floatmax(T), reinterpret(T, rand(rng, T === Float32 ? UInt32 : UInt64))))
                 @test C._verify_penalty_scaling_exact(p, factor, "constraint", 7) ==
                       _reference_penalty_scaling(p, factor, "constraint", 7, T)
+            end
+
+            # Equal polynomials with visibly different iteration orders.
+            function mixed_scaling_layouts()
+                terms = [term((i,)) for i in 1:64]
+                for (i, a) in enumerate(terms), b in terms[(i + 1):end]
+                    forward = Dict(a => Inf, b => floatmax(Float64))
+                    reverse = Dict(b => floatmax(Float64), a => Inf)
+                    first(keys(forward)) != first(keys(reverse)) && return forward, reverse
+                end
+                error("Could not produce opposite term orders")
+            end
+            forward, reverse = mixed_scaling_layouts()
+            @test forward == reverse
+            @test first(values(forward)) != first(values(reverse))
+            for layout in (forward, reverse)
+                p = PBO.PBF{V,Float64,typeof(layout)}(layout)
+                for factor in (2.0, 2 // 1)
+                    @test C._verify_penalty_scaling_exact(p, factor, "constraint", 7) ==
+                          (false, "Penalty polynomial coefficient on constraint 7 is not finite")
+                end
+                @test C._verify_penalty_scaling_exact(p, Inf, "constraint", 7) ==
+                      (false, "Applied penalty on constraint 7 is not finite in exact arithmetic")
             end
         end
 
