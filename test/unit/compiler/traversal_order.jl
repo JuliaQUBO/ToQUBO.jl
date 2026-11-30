@@ -25,24 +25,24 @@ function _hamiltonian_order_layouts(contributions)
 
     # Dict traversal can stay fixed when only insertion order changes. Vary
     # the shared index and table size while keeping the canonical type order.
-    for id in 1:256, capacity in (0, 16, 64)
+    for id in 1:256
         indices = (
             MOI.ConstraintIndex{SAF,MOI.EqualTo{Float64}}(id),
             MOI.ConstraintIndex{SAF,MOI.GreaterThan{Float64}}(id),
             MOI.ConstraintIndex{SAF,MOI.LessThan{Float64}}(id),
         )
-        rounded_sums = map(insertion_orders) do order
+        layouts = Dict{Float64,Tuple{Int,NTuple{3,Int}}}()
+        for capacity in (0, 16, 64), order in insertion_orders
             terms = Dict{MOI.ConstraintIndex,Float64}()
             sizehint!(terms, capacity)
             for j in order
                 terms[indices[j]] = contributions[j]
             end
-            return foldl(+, values(terms); init = 0.0)
-        end
-        zero_order = findfirst(iszero, rounded_sums)
-        one_order = findfirst(==(1.0), rounded_sums)
-        if !isnothing(zero_order) && !isnothing(one_order)
-            return indices, capacity, (insertion_orders[zero_order], insertion_orders[one_order])
+            raw_sum = foldl(+, values(terms); init = 0.0)
+            get!(layouts, raw_sum, (capacity, order))
+            if haskey(layouts, 0.0) && haskey(layouts, 1.0)
+                return indices, (layouts[0.0], layouts[1.0])
+            end
         end
     end
     error("Could not construct Dict layouts with different rounded Hamiltonian sums")
@@ -117,9 +117,9 @@ function test_compiler_traversal_order()
             # Canonical type order gives ((2^53 + 1) - 2^53) == 0.0 after
             # rounding. A raw order that cancels the large terms first gives 1.0.
             contributions = (T(2)^53, one(T), -T(2)^53)
-            indices, capacity, orders = _hamiltonian_order_layouts(contributions)
+            indices, layouts = _hamiltonian_order_layouts(contributions)
             arch = QUBOTools.GenericArchitecture()
-            for (order, raw_sum) in zip(orders, (0.0, 1.0))
+            for ((capacity, order), raw_sum) in zip(layouts, (0.0, 1.0))
                 m = ToQUBO.Optimizer{T}()
                 MOI.set(m, MOI.ObjectiveFunction{SAF}(), MOI.ScalarAffineFunction(MOI.ScalarAffineTerm{T}[], zero(T)))
                 sizehint!(m.g, capacity)
