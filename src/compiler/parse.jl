@@ -36,8 +36,12 @@ function parse!(
     return nothing
 end
 
-@inline function _affine_addend_lost(a, b, total)
-    return isfinite(total) && ((!iszero(a) && total == b) || (!iszero(b) && total == a))
+@inline function _affine_addition_rounded(a, b, total)
+    (isfinite(a) && isfinite(b)) || return false
+    isfinite(total) || return true
+    # With the larger magnitude first, FastTwoSum recovers the exact
+    # remainder. A mismatch detects partial as well as complete loss.
+    return abs(a) >= abs(b) ? total - a != b : total - b != a
 end
 
 function _parse_affine!(
@@ -54,8 +58,9 @@ function _parse_affine!(
             part = c * weight
             total = old + part
             if Track && !lost
-                lost = _affine_addend_lost(old, part, total) ||
-                       (iszero(part) && !iszero(c) && !iszero(weight))
+                lost = _affine_addition_rounded(old, part, total) ||
+                       (isfinite(c) && isfinite(weight) &&
+                        (!isfinite(part) || (iszero(part) && !iszero(c) && !iszero(weight))))
             end
             g[term] = total
         end
@@ -64,7 +69,7 @@ function _parse_affine!(
     old = g[nothing]
     total = old + f.constant
     g[nothing] = total
-    return lost || (Track && _affine_addend_lost(old, f.constant, total))
+    return lost || (Track && _affine_addition_rounded(old, f.constant, total))
 end
 
 function _parse_affine_inequality(model::Virtual.Model{T}, f::SAF{T}, s) where {T}
@@ -75,7 +80,7 @@ function _parse_affine_inequality(model::Virtual.Model{T}, f::SAF{T}, s) where {
     old = g[nothing]
     total = old - rhs
     g[nothing] = total
-    return g, lost || (track && _affine_addend_lost(old, -rhs, total))
+    return g, lost || (track && _affine_addition_rounded(old, -rhs, total))
 end
 
 function parse!(

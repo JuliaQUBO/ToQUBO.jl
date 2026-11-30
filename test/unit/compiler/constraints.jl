@@ -466,6 +466,22 @@ function test_compiler_affine_inequality_bound_rounding()
             @test minimum(e.energy for e in entries) == -1
         end
 
+        # A partially rounded constant can escape the near-zero bound
+        # check. The exact residual at (0, 1, 1) is one.
+        model, _ = fixture([41.0, large, 4.0], -3.0, MOI.LessThan(large))
+        MOI.optimize!(model)
+        metadata = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+        @test metadata["sufficient_bound"]["certified"]
+        target = MOI.get(model, Attributes.TargetModel())
+        n_target = MOI.get(target, MOI.NumberOfVariables())
+        @test n_target <= 9
+        if n_target <= 9
+            entries = _enumerate_compiled_hamiltonian(model)
+            zero_states = Set(e.decoded for e in entries if e.zero_penalty)
+            @test zero_states == Set([(0, 0, 0), (1, 0, 0), (0, 0, 1), (1, 0, 1), (0, 1, 0)])
+            @test minimum(e.energy for e in entries) == -2
+        end
+
         shifted = ToQUBO.Optimizer{Float64}()
         y, _ = MOI.add_constrained_variable(shifted, MOI.Integer())
         MOI.add_constraint(shifted, y, MOI.Interval(1.0, 2.0))
@@ -475,6 +491,30 @@ function test_compiler_affine_inequality_bound_rounding()
         MOI.set(shifted, Attributes.Warnings(), false)
         @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(shifted)
         @test MOI.get(shifted, Attributes.CompilationStatus()) == MOI.INFEASIBLE
+
+        model, _ = fixture(
+            [-large], large, MOI.LessThan(-1.0);
+            penalty_method = Attributes.UnbalancedPenalty(),
+        )
+        MOI.set(model, Attributes.ErrorInfeasibleConstraints(), true)
+        @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+        @test MOI.get(model, Attributes.CompilationStatus()) == MOI.INFEASIBLE
+
+        # Both old and exact bounds say redundant, but explicit retention
+        # still needs the original offset and its exact slack range.
+        retained = ToQUBO.Optimizer{Float64}()
+        y, _ = MOI.add_constrained_variable(retained, MOI.Integer())
+        MOI.add_constraint(retained, y, MOI.Interval(1.0, 2.0))
+        row = MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, y)], large)
+        ci = MOI.add_constraint(retained, row, MOI.LessThan(large + 4.0))
+        MOI.set(retained, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+        MOI.set(retained, MOI.ObjectiveFunction{MOI.VariableIndex}(), y)
+        MOI.set(retained, Attributes.IgnoreFeasibleConstraints(), false)
+        MOI.set(retained, Attributes.Warnings(), false)
+        MOI.optimize!(retained)
+        slack = MOI.get(retained, Attributes.SlackVariableEncodingFunction(), ci)
+        @test PBO.bounds(slack) == (0.0, 3.0)
+        @test MOI.get(retained, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]["certified"]
 
         # The lower endpoint can also round across zero. A nonquadratic
         # method must never turn that numerical uncertainty into infeasibility.
@@ -567,6 +607,12 @@ function test_compiler_affine_inequality_bound_rounding()
             @test minimum(e.energy for e in entries) == -1
         end
 
+        model, ci = fixture([12.0, large], -large, MOI.LessThan(0.0); slack_bits = 1)
+        check_only_all_ones_is_forbidden(model, ci, 2)
+        coarse, _ = fixture([large, 4.0, 4.0], -large, MOI.LessThan(4.0); slack_bits = 1)
+        @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(coarse)
+        @test MOI.get(coarse, MOI.RawStatusString()) == "Unrepresentable affine inequality"
+
         # Approximate slack on an unaffected residual is still allowed.
         model, ci = fixture([1.0, 1.0], 0.0, MOI.LessThan(prevfloat(2.0)); slack_bits = 2)
         MOI.optimize!(model)
@@ -587,13 +633,15 @@ function test_compiler_affine_inequality_bound_rounding()
             @test MOI.get(model, MOI.RawStatusString()) == "Unrepresentable affine inequality"
         end
 
-        for c in (2.0^511, 2.0^-537)
-            model, ci = fixture([c], -c, MOI.LessThan(0.0); ignore = false, slack_bits = 1)
+        for (c, bits) in ((2.0^511, 1), (2.0^-537, 1), (3.0 * 2.0^509, 2))
+            model, ci = fixture([c], -c, MOI.LessThan(0.0); ignore = false, slack_bits = bits)
             # These coefficients fit, even though they need the range check.
             MOI.set(model, Attributes.ConstraintEncodingPenaltyHint(), ci, 1.0)
             MOI.optimize!(model)
             @test MOI.get(model, Attributes.CompilationStatus()) == MOI.LOCALLY_SOLVED
             @test all(isfinite, values(model.g[ci]))
+            entries = _enumerate_compiled_hamiltonian(model)
+            @test Set(e.decoded for e in entries if e.zero_penalty) == Set([(0,), (1,)])
         end
 
         # One real slack bit cannot represent the intermediate lattice value.

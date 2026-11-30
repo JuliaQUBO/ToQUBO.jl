@@ -19,7 +19,7 @@ ToQUBO.Attributes.ErrorInfeasibleConstraints
 
 With the default architecture, ToQUBO checks finite affine inequalities
 in exact arithmetic when a bound suggests redundancy or infeasibility, comes close to zero after
-cancellation, or an IEEE floating-point operation loses an entire term
+cancellation, or IEEE floating-point addition rounds
 during parsing. If the rounded bound is in dispute, the exact source
 determines the feasibility classification. To recover a quadratic
 penalty, ToQUBO can cap coefficients in an equivalent Boolean covering

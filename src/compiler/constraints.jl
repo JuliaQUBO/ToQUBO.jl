@@ -211,11 +211,12 @@ function _prepare_affine_inequality(
     if upper_q > 0
         if !quadratic
             # These methods depend on the original residual magnitude.
-            (redundant || (infeasible && lower_q <= 0)) && return nothing
+            (redundant || infeasible != (lower_q > 0)) && return nothing
             return (; g, bounds, recovered = nothing)
         end
-        if !redundant && !(infeasible && lower_q <= 0) &&
-           (!discretize || !_affine_square_needs_check(T, raw_q, l_q, u_q, discretize)) &&
+        if !redundant && infeasible == (lower_q > 0) &&
+           !_affine_square_needs_check(T, raw_q, l_q, u_q, discretize;
+               include_constant = discretize) &&
            _matches_exact_affine_bounds(g, bounds, raw_q)
             return (; g, bounds, recovered = nothing)
         end
@@ -227,7 +228,8 @@ function _prepare_affine_inequality(
         # The exact source proves this row redundant. The rounded
         # residual is not needed for omission or for a penalty.
         return _materialize_affine_inequality(T, PBO.PBF{VI,Rational{BigInt}}())
-    elseif redundant && !(quadratic && _affine_square_needs_check(T, raw_q, l_q, u_q, discretize))
+    elseif redundant && !(quadratic && _affine_square_needs_check(T, raw_q, l_q, u_q, discretize)) &&
+           _matches_exact_affine_bounds(g, bounds, raw_q)
         return (; g, bounds, recovered = nothing)
     else
         # Retain a genuinely redundant row if requested. Keep its exact
@@ -249,9 +251,15 @@ function _matches_exact_affine_bounds(g, (l, u), raw_q)
     return _exact_rational(l) == l_q && _exact_rational(u) == u_q
 end
 
-function _affine_square_needs_check(::Type{T}, q, l, u, discretize) where {T}
+function _affine_square_needs_check(::Type{T}, q, l, u, discretize; include_constant = true) where {T}
     T <: AbstractFloat || return false
-    step = _pbf_all_coeff_gcd(q)
+    step = if include_constant
+        _pbf_all_coeff_gcd(q)
+    else
+        # With explicit real slack, a fine RHS alone does not make the
+        # variable coefficients large in units of their binary precision.
+        foldl(gcd, (c for (term, c) in q if !isempty(term)); init = zero(Rational{BigInt}))
+    end
     iszero(step) && return false
 
     # Discretization divides out the common step. Otherwise any odd
@@ -376,10 +384,17 @@ function _affine_inequality_precision_error!(model::Virtual.Model{T}, ci, reason
     )
 end
 
-function _checked_affine_inequality(model, ci, f, s, arch)
+function _checked_affine_inequality(model, ci, f, s, arch, context)
     quadratic = _is_quadratic_penalty(model, ci)
     residual = _inequality_residual(model, f, s, arch; quadratic)
     if isnothing(residual)
+        if context isa _DirectConstraintContext && Attributes.error_infeasible_constraints(model)
+            raw_q = _parse_set_exact_rational(model, f, s)
+            if !isnothing(raw_q) && _affine_bound_is_infeasible(_pbf_bounds_rational(raw_q), s)
+                op, rhs = s isa LT ? ("<=", s.upper) : (">=", s.lower)
+                _infeasible_constraint_error!(model, _constraint_message("Infeasible", f, op, rhs))
+            end
+        end
         reason = quadratic ?
                  "The recovered residual or its bounds cannot be represented exactly." :
                  "The selected penalty method cannot preserve the exact residual and classification."
@@ -397,13 +412,23 @@ function _covers_affine_slack(slack_q, residual_q, s)
     for (term, weight) in slack_q
         isempty(term) && continue
         (length(term) == 1 && weight >= 0) || return false
-        isinteger(weight / step) && push!(weights, weight)
+        push!(weights, weight)
     end
 
+    sort!(weights)
+    _covers_slack_grid(weights, step, needed) && return true
+    # A finer grid can also cover the residual lattice. Keep the first
+    # proof because additional weights need not belong to that lattice.
+    finer_step = foldl(gcd, weights; init = step)
+    return finer_step != step && _covers_slack_grid(weights, finer_step, needed)
+end
+
+function _covers_slack_grid(weights, step, needed)
     # The next Boolean weight extends the covered lattice interval only
     # if it leaves no hole between the old interval and its shifted copy.
     covered = zero(step)
-    for weight in sort!(weights)
+    for weight in weights
+        isinteger(weight / step) || continue
         weight <= covered + step || break
         covered += weight
         covered >= needed && return true
@@ -641,7 +666,7 @@ function constraint(
     arch::AbstractArchitecture,
     context::_ConstraintFeasibilityContext,
 ) where {T}
-    residual = _checked_affine_inequality(model, ci, f, s, arch)
+    residual = _checked_affine_inequality(model, ci, f, s, arch, context)
     return _affine_inequality_penalty(model, ci, f, s, context, residual)
 end
 
@@ -719,8 +744,8 @@ function constraint(
     context::_ConstraintFeasibilityContext,
 ) where {T}
     lt, gt = LT{T}(s.upper), GT{T}(s.lower)
-    upper = _checked_affine_inequality(model, ci, f, lt, arch)
-    lower = _checked_affine_inequality(model, ci, f, gt, arch)
+    upper = _checked_affine_inequality(model, ci, f, lt, arch, context)
+    lower = _checked_affine_inequality(model, ci, f, gt, arch, context)
     p_upper = _affine_inequality_penalty(model, ci, f, lt, context, upper)
     p_lower = _affine_inequality_penalty(model, ci, f, gt, context, lower)
     p = _combine_penalties(p_upper, p_lower)
