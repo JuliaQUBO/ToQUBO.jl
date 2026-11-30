@@ -17,6 +17,17 @@ ToQUBO.Attributes.IgnoreFeasibleConstraints
 ToQUBO.Attributes.ErrorInfeasibleConstraints
 ```
 
+Finite affine inequalities get an exact check when the compiled residual
+appears redundant or its bound is close to zero after cancellation. If the
+original inequality still has a positive violation bound, ToQUBO can cap
+coefficients in an equivalent Boolean covering inequality before applying
+the quadratic penalty. The cap preserves the feasible Boolean assignments.
+Recovery verifies that the selected slack encoding covers the required
+residual values and that the coefficients of the recovered penalty are
+representable. A failed check reports a compilation error. Nonquadratic
+methods also report an error if the original bound would incorrectly
+classify the row as redundant.
+
 ## Solve-Result Feasibility
 
 These attributes control how sampled results surface source-model feasibility

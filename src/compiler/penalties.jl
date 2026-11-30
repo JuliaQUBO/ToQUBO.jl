@@ -820,6 +820,11 @@ function _is_exact_scalar_discretization(
     g_raw = _parse(model, f, s, arch)
     g_disc = copy(g_raw)
     _discretize!(g_disc)
+    if f isa SAF{T} && s isa Union{LT{T},GT{T}}
+        residual = _prepare_affine_inequality(model, f, s, g_disc, PBO.bounds(g_disc), true)
+        isnothing(residual) && return false
+        !isnothing(residual.recovered) && return true
+    end
 
     scale_q = nothing
     for ω in union(keys(g_raw), keys(g_disc))
@@ -914,36 +919,31 @@ function _lift_constraint_slacks!(
                 else
                     return false, "Unsupported SOS1 slack variable encoding for incumbent lifting"
                 end
-            elseif f isa Union{SAF{T},SQF{T},SNF} && s isa LT{T}
+            elseif f isa Union{SAF{T},SQF{T},SNF} && s isa Union{LT{T},GT{T}}
                 length(slack_vars) == 1 ||
                     return false, "Unexpected slack variable count on constraint $(ci.value)"
-                g_pre = _parse(model, f, s, arch)
-                Attributes.discretize(model) && _discretize!(g_pre)
-                r_q = _eval_pbf_rational(g_pre, y_inc)
+                residual = _inequality_residual(model, f, s, arch)
+                isnothing(residual) &&
+                    return false, "Failed to prepare constraint $(ci.value) residual"
+                r_q = _eval_pbf_rational(residual.g, y_inc)
                 isnothing(r_q) &&
                     return false, "Failed to evaluate constraint $(ci.value) residual"
-                ok, reason = _lift_encoded_variable!(y_inc, only(slack_vars), -r_q; is_slack = true)
-                ok || return false, reason
-            elseif f isa Union{SAF{T},SQF{T},SNF} && s isa GT{T}
-                length(slack_vars) == 1 ||
-                    return false, "Unexpected slack variable count on constraint $(ci.value)"
-                g_pre = _parse(model, f, s, arch)
-                Attributes.discretize(model) && _discretize!(g_pre)
-                r_q = _eval_pbf_rational(g_pre, y_inc)
-                isnothing(r_q) &&
-                    return false, "Failed to evaluate constraint $(ci.value) residual"
-                ok, reason = _lift_encoded_variable!(y_inc, only(slack_vars), r_q; is_slack = true)
+                slack_q = s isa LT{T} ? -r_q : r_q
+                ok, reason =
+                    _lift_encoded_variable!(y_inc, only(slack_vars), slack_q; is_slack = true)
                 ok || return false, reason
             elseif f isa Union{SAF{T},SQF{T},SNF} && s isa MOI.Interval{T}
                 idx = 1
                 s_lt = LT{T}(s.upper)
-                g_lt = _parse(model, f, s_lt, arch)
-                Attributes.discretize(model) && _discretize!(g_lt)
-                l_lt, u_lt = PBO.bounds(g_lt)
+                residual_lt = _inequality_residual(model, f, s_lt, arch)
+                isnothing(residual_lt) &&
+                    return false, "Failed to prepare constraint $(ci.value) upper residual"
+                g_lt = residual_lt.g
+                l_lt, u_lt = residual_lt.bounds
                 if !(u_lt <= zero(T) && Attributes.ignore_feasible_constraints(model)) &&
                    !_is_unbalanced_penalty(model, ci) &&
                    !_is_augmented_lagrangian(model, ci) &&
-                   !_is_nonnegative(g_lt)
+                   l_lt < zero(T)
                     idx <= length(slack_vars) ||
                         return false, "Missing LessThan slack variable on interval constraint $(ci.value)"
                     r_lt = _eval_pbf_rational(g_lt, y_inc)
@@ -960,13 +960,15 @@ function _lift_constraint_slacks!(
                 end
 
                 s_gt = GT{T}(s.lower)
-                g_gt = _parse(model, f, s_gt, arch)
-                Attributes.discretize(model) && _discretize!(g_gt)
-                l_gt, u_gt = PBO.bounds(g_gt)
+                residual_gt = _inequality_residual(model, f, s_gt, arch)
+                isnothing(residual_gt) &&
+                    return false, "Failed to prepare constraint $(ci.value) lower residual"
+                g_gt = residual_gt.g
+                l_gt, u_gt = residual_gt.bounds
                 if !(l_gt >= zero(T) && Attributes.ignore_feasible_constraints(model)) &&
                    !_is_unbalanced_penalty(model, ci) &&
                    !_is_augmented_lagrangian(model, ci) &&
-                   !_is_nonpositive(g_gt)
+                   u_gt > zero(T)
                     idx <= length(slack_vars) ||
                         return false, "Missing GreaterThan slack variable on interval constraint $(ci.value)"
                     r_gt = _eval_pbf_rational(g_gt, y_inc)
@@ -1574,23 +1576,29 @@ function _certify_scalar_inequality_piece_rational(
     arch::AbstractArchitecture,
     ci_id::Integer;
     p_float::Union{PBO.PBF,Nothing} = nothing,
+    residual = _inequality_residual(model, f, s, arch),
 )::Tuple{
     Union{PBO.PBF{VI,Rational{BigInt}},_VerifiedSquarePiece,Nothing},
     Union{Rational{BigInt},Nothing},
     Union{String,Nothing},
 } where {T}
-    r_raw_q = _parse_set_exact_rational(model, f, s)
-    isnothing(r_raw_q) &&
-        return nothing, nothing, "Constraint $(ci_id) residual could not be parsed in exact arithmetic"
+    isnothing(residual) &&
+        return nothing, nothing, "Constraint $(ci_id) affine inequality could not be represented"
 
-    g_disc = _parse(model, f, s, arch)
-    Attributes.discretize(model) && _discretize!(g_disc)
-    r_disc_q = _pbf_to_rational(g_disc)
-
-    if isnothing(r_disc_q) || !_is_positive_rational_multiple(r_disc_q, r_raw_q)
-        return nothing,
-        nothing,
-        "Constraint $(ci_id) residual was rounded in floating-point arithmetic or discretization"
+    if isnothing(residual.recovered)
+        r_raw_q = _parse_set_exact_rational(model, f, s)
+        isnothing(r_raw_q) &&
+            return nothing, nothing, "Constraint $(ci_id) residual could not be parsed in exact arithmetic"
+        r_disc_q = _pbf_to_rational(residual.g)
+        if isnothing(r_disc_q) || !_is_positive_rational_multiple(r_disc_q, r_raw_q)
+            return nothing,
+            nothing,
+            "Constraint $(ci_id) residual was rounded in floating-point arithmetic or discretization"
+        end
+    else
+        # Clipping at the exact upper endpoint preserves the inequality on
+        # all Boolean states, even though the residual need not be proportional.
+        r_disc_q = residual.recovered
     end
 
     if isnothing(slack_var)
@@ -1844,11 +1852,11 @@ function _certify_constraint_penalty_rational(
         min_piece_gap_q = nothing
 
         s_lt = LT{T}(s.upper)
-        g_lt = _parse(model, f, s_lt, arch)
-        Attributes.discretize(model) && _discretize!(g_lt)
-        _, u_lt = PBO.bounds(g_lt)
+        residual_lt = _inequality_residual(model, f, s_lt, arch)
+        isnothing(residual_lt) && return nothing, "Failed to prepare constraint $(id) upper residual"
+        l_lt, u_lt = residual_lt.bounds
         if !(u_lt <= zero(T) && Attributes.ignore_feasible_constraints(model))
-            slack_lt = if !_is_nonnegative(g_lt)
+            slack_lt = if l_lt < zero(T)
                 idx <= length(slack_vars) ||
                     return nothing, "Missing LessThan slack variable on interval constraint $(id)"
                 sv = slack_vars[idx]
@@ -1858,7 +1866,9 @@ function _certify_constraint_penalty_rational(
                 nothing
             end
             g_lt_q, gap_lt_q, reason_lt =
-                _certify_scalar_inequality_piece_rational(model, f, s_lt, slack_lt, arch, id)
+                _certify_scalar_inequality_piece_rational(
+                    model, f, s_lt, slack_lt, arch, id; residual = residual_lt,
+                )
             isnothing(g_lt_q) && return nothing, reason_lt
             for (ω, c) in g_lt_q
                 g_total_q[ω] += c
@@ -1874,11 +1884,11 @@ function _certify_constraint_penalty_rational(
         end
 
         s_gt = GT{T}(s.lower)
-        g_gt = _parse(model, f, s_gt, arch)
-        Attributes.discretize(model) && _discretize!(g_gt)
-        l_gt, _ = PBO.bounds(g_gt)
+        residual_gt = _inequality_residual(model, f, s_gt, arch)
+        isnothing(residual_gt) && return nothing, "Failed to prepare constraint $(id) lower residual"
+        l_gt, u_gt = residual_gt.bounds
         if !(l_gt >= zero(T) && Attributes.ignore_feasible_constraints(model))
-            slack_gt = if !_is_nonpositive(g_gt)
+            slack_gt = if u_gt > zero(T)
                 idx <= length(slack_vars) ||
                     return nothing, "Missing GreaterThan slack variable on interval constraint $(id)"
                 sv = slack_vars[idx]
@@ -1888,7 +1898,9 @@ function _certify_constraint_penalty_rational(
                 nothing
             end
             g_gt_q, gap_gt_q, reason_gt =
-                _certify_scalar_inequality_piece_rational(model, f, s_gt, slack_gt, arch, id)
+                _certify_scalar_inequality_piece_rational(
+                    model, f, s_gt, slack_gt, arch, id; residual = residual_gt,
+                )
             isnothing(g_gt_q) && return nothing, reason_gt
             for (ω, c) in g_gt_q
                 g_total_q[ω] += c

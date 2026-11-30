@@ -314,6 +314,133 @@ function test_compiler_constraints_feasibility_actions()
     return nothing
 end
 
+function test_compiler_affine_inequality_bound_rounding()
+    @testset "Affine inequality bound rounding" begin
+        function fixture(
+            weights, constant, set;
+            order = eachindex(weights),
+            ignore = true,
+            stable = true,
+            penalty_method = nothing,
+            slack_bits = nothing,
+        )
+            model = ToQUBO.Optimizer{Float64}()
+            vars, _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), length(weights)))
+            f = MOI.ScalarAffineFunction(
+                [MOI.ScalarAffineTerm(weights[i], vars[i]) for i in order],
+                constant,
+            )
+            ci = MOI.add_constraint(model, f, set)
+            objective =
+                MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(-1.0, x) for x in vars], 0.0)
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(model, MOI.ObjectiveFunction{typeof(objective)}(), objective)
+            MOI.set(model, Attributes.StableCompilation(), stable)
+            MOI.set(model, Attributes.IgnoreFeasibleConstraints(), ignore)
+            MOI.set(model, Attributes.Warnings(), false)
+            MOI.set(model, Attributes.PenaltyIncumbent(), Dict(x => 0 for x in vars))
+            if !isnothing(penalty_method)
+                MOI.set(model, Attributes.ConstraintEncodingMethod(), ci, penalty_method)
+                MOI.set(model, Attributes.ConstraintEncodingPenaltyHint(), ci, 3.0)
+            end
+            if !isnothing(slack_bits)
+                MOI.set(model, Attributes.Discretize(), false)
+                MOI.set(model, Attributes.SlackVariableEncodingBits(), ci, slack_bits)
+            end
+            return model, ci
+        end
+
+        function check_only_all_ones_is_forbidden(model, ci, n)
+            MOI.optimize!(model)
+            @test !isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+            metadata = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+            @test metadata["sufficient_bound"]["certified"] === true
+            @test metadata["incumbent"]["representable"] === true
+            @test metadata["incumbent"]["zero_penalty"] === true
+            target = MOI.get(model, Attributes.TargetModel())
+            n_target = MOI.get(target, MOI.NumberOfVariables())
+            @test n_target <= n + 3
+            n_target <= n + 3 || return
+
+            entries = _enumerate_compiled_hamiltonian(model)
+            feasible = Set(e.decoded for e in entries if e.zero_penalty)
+            @test length(feasible) == (1 << n) - 1
+            @test !(ntuple(_ -> 1, n) in feasible)
+            @test minimum(e.energy for e in entries) == 1 - n
+            @test all(e.zero_penalty for e in entries if e.energy == 1 - n)
+        end
+
+        large = 2.0^54
+        for weights in ([1.0, large], [large, 1.0]), stable in (false, true),
+            order in (1:2, 2:-1:1)
+            model, ci = fixture(weights, -large, MOI.LessThan(0.0); stable, order)
+            check_only_all_ones_is_forbidden(model, ci, 2)
+        end
+
+        for (weights, constant, set) in (
+            ([-1.0, -large], large, MOI.GreaterThan(0.0)),
+            ([large], 1.0, MOI.LessThan(large)),
+            ([large, 1.0, 1.0, 1.0, 1.0, 1.0], -(large + 4), MOI.LessThan(0.0)),
+            ([ldexp(1.0, -60), ldexp(large, -60)], -ldexp(large, -60), MOI.LessThan(0.0)),
+            ([large, large], -large, MOI.LessThan(0.0)),
+        )
+            model, ci = fixture(weights, constant, set)
+            check_only_all_ones_is_forbidden(model, ci, length(weights))
+        end
+
+        model, ci = fixture([1.0, large], -large, MOI.LessThan(0.0); ignore = false)
+        check_only_all_ones_is_forbidden(model, ci, 2)
+
+        model, ci = fixture([1.0, large], -large, MOI.LessThan(1.0))
+        MOI.optimize!(model)
+        @test isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+        @test MOI.get(model, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]["certified"]
+
+        # The other endpoint controls the linear shortcut for a lower bound.
+        model, ci = fixture([1.0, large], -large, MOI.GreaterThan(0.0))
+        MOI.optimize!(model)
+        @test MOI.get(model, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]["certified"]
+        target = MOI.get(model, Attributes.TargetModel())
+        n_target = MOI.get(target, MOI.NumberOfVariables())
+        @test n_target == 3
+        if n_target <= 3
+            entries = _enumerate_compiled_hamiltonian(model)
+            @test Set(e.decoded for e in entries if e.zero_penalty) == Set([(0, 1), (1, 1)])
+            @test minimum(e.energy for e in entries) == -2
+        end
+
+        # An explicit approximate method still receives its original residual
+        # when the disputed endpoint is nonredundant.
+        model, ci = fixture(
+            [1.0], 0.0, MOI.LessThan(prevfloat(1.0));
+            penalty_method = Attributes.UnbalancedPenalty(),
+        )
+        MOI.set(model, Attributes.Discretize(), false)
+        MOI.optimize!(model)
+        @test !isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+
+        model, ci = fixture([1.0, large], -large, MOI.LessThan(0.0); slack_bits = 1)
+        check_only_all_ones_is_forbidden(model, ci, 2)
+
+        # One real slack bit cannot represent the intermediate lattice value.
+        model, _ = fixture([large, 1.0, 1.0], -large, MOI.LessThan(1.0); slack_bits = 1)
+        @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+        @test MOI.get(model, MOI.RawStatusString()) == "Unrepresentable affine inequality"
+
+        for (weights, offset, method) in (
+            ([1.0, large], -large, Attributes.UnbalancedPenalty()),
+            ([1.0, large, 2.0^-500], -large, nothing),
+            ([2.0^52, 2.0^106, 1.0], -2.0^106, nothing),
+        )
+            model, _ = fixture(weights, offset, MOI.LessThan(0.0); penalty_method = method)
+            @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+            @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+            @test MOI.get(model, MOI.RawStatusString()) == "Unrepresentable affine inequality"
+        end
+    end
+    return nothing
+end
+
 function test_compiler_constraints_strict_infeasible_status()
     function infeasible_model(constructor = nothing)
         model = ToQUBO.Optimizer{Float64}(constructor)
@@ -581,6 +708,43 @@ function test_compiler_constraints_indicator_interval_sets()
 
         @test ToQUBO.Compiler.constraint(model, c_quadratic, f_quadratic, s, arch) ==
               a * PBO.PBF{VI,Float64}([x[2], x[3]] => 1.0)
+    end
+
+    # The lower side must also be recovered. Otherwise its negative linear
+    # penalty can cancel the upper side at the violating assignment.
+    model = ToQUBO.Optimizer{Float64}()
+    arch = ToQUBO.Compiler.GenericArchitecture()
+    vars, _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 3))
+    activation, x, y = vars
+    large = 2.0^54
+    f = MOI.VectorAffineFunction(
+        [
+            MOI.VectorAffineTerm(1, MOI.ScalarAffineTerm(1.0, activation)),
+            MOI.VectorAffineTerm(2, MOI.ScalarAffineTerm(1.0, x)),
+            MOI.VectorAffineTerm(2, MOI.ScalarAffineTerm(large, y)),
+        ],
+        [0.0, -large],
+    )
+    s = MOI.Indicator{MOI.ACTIVATE_ON_ONE}(MOI.Interval(0.0, 0.0))
+    ci = MOI.add_constraint(model, f, s)
+    ToQUBO.Compiler.variables!(model, arch)
+    p = ToQUBO.Compiler.constraint(model, ci, f, s, arch)
+    a_target, x_target, y_target = [
+        only(ToQUBO.Virtual.target(model.source[v])) for v in vars
+    ]
+    vars_p = PBO.variables(p)
+    @test length(vars_p) <= 5
+    if length(vars_p) <= 5
+        zero_states = Set{NTuple{3,Int}}()
+        for bits in Iterators.product(fill(0:1, length(vars_p))...)
+            state = Dict(zip(vars_p, bits))
+            value = ToQUBO.Compiler._eval_pbf_rational(p, state)
+            @test value >= 0
+            if iszero(value)
+                push!(zero_states, (state[a_target], state[x_target], state[y_target]))
+            end
+        end
+        @test zero_states == Set([(0, i, j) for i in 0:1 for j in 0:1] ∪ [(1, 0, 1)])
     end
 
     return nothing
@@ -1038,6 +1202,7 @@ function test_compiler_constraints()
         test_compiler_constraints_sign_definite_penalty()
         test_compiler_constraints_quadratic_greater_than_always_feasible()
         test_compiler_constraints_feasibility_actions()
+        test_compiler_affine_inequality_bound_rounding()
         test_compiler_constraints_strict_infeasible_status()
         test_compiler_constraints_equality_feasibility_classification()
         test_compiler_constraints_indicator_inner_infeasible_is_gated()
