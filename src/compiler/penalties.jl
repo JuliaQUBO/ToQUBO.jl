@@ -2103,9 +2103,16 @@ function _verify_penalty_scaling_exact(
         err isa Union{InexactError,OverflowError} || rethrow()
         any(term -> invalid_coefficient(last(term)), p) &&
             return _invalid_penalty_coefficient(kind, id)
+        narrowed_coeff = try
+            T(coeff)
+        catch conversion_error
+            conversion_error isa Union{InexactError,OverflowError} || rethrow()
+            nothing
+        end
+        isnothing(narrowed_coeff) && rethrow()
         for (_, c) in p
             prod_t = try
-                T(coeff) * c
+                narrowed_coeff * c
             catch product_error
                 product_error isa Union{InexactError,OverflowError} || rethrow()
                 continue

@@ -162,9 +162,9 @@ function test_compiler_exact_assembly_arithmetic()
     end
 end
 
-# Rational reference implementations for the exact shortcuts. The scaling
+# Rational reference implementations for the IEEE exact shortcuts. The scaling
 # reference checks coefficient validity before testing scaled products.
-function _reference_penalty_scaling(p, coeff, kind, id, T)
+function _reference_penalty_scaling(p, coeff, kind, id, T::Type{<:ToQUBO.Compiler._FastIEEE})
     C = ToQUBO.Compiler
     coeff_q = C._exact_rational(coeff)
     (isnothing(coeff) || !isfinite(coeff) || isnothing(coeff_q)) &&
@@ -324,10 +324,20 @@ function test_compiler_exact_certification_fast_paths()
                 forward, reverse = mixed_scaling_layouts(unit, large)
                 @test forward == reverse
                 @test first(values(forward)) != first(values(reverse))
+                factor = 2 / 3
+                expected = (
+                    false,
+                    "Scaled penalty term on constraint 7 lost precision or overflowed in floating-point arithmetic",
+                )
+                unit_data = filter(term -> last(term) == unit, forward)
+                unit_p = PBO.PBF{V,Rational{Int8},typeof(unit_data)}(unit_data)
+                @test C._verify_penalty_scaling_exact(unit_p, factor, "constraint", 7) == expected
+                large_data = filter(term -> last(term) == large, forward)
+                large_p = PBO.PBF{V,Rational{Int8},typeof(large_data)}(large_data)
+                @test_throws OverflowError C._verify_penalty_scaling_exact(large_p, factor, "constraint", 7)
                 for layout in (forward, reverse)
                     p = PBO.PBF{V,Rational{Int8},typeof(layout)}(layout)
-                    @test C._verify_penalty_scaling_exact(p, 2 / 3, "constraint", 7) ==
-                        (false, "Scaled penalty term on constraint 7 lost precision or overflowed in floating-point arithmetic")
+                    @test C._verify_penalty_scaling_exact(p, factor, "constraint", 7) == expected
                 end
             end
         end
