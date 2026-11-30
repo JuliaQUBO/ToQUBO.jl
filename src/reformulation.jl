@@ -536,13 +536,35 @@ _add_evaluation_term(value, term, exact) = (value + term, missing)
 _add_evaluation_term(value::Int, term::_EvaluationFloat, ::Nothing) =
     (value + term, iszero(value) && isfinite(term) ? nothing : missing)
 
+function _evaluation_dyadic(x::T) where {T<:_EvaluationFloat}
+    fraction, exponent = frexp(x)
+    mantissa = Int64(ldexp(fraction, precision(T)))
+    # Strip exact factors of two, including those in subnormal significands.
+    zeros = trailing_zeros(mantissa)
+    return mantissa >> zeros, exponent - precision(T) + zeros
+end
+
+function _add_evaluation_dyadic(exact::Tuple{BigInt,Int}, term::_EvaluationFloat)
+    iszero(term) && return exact
+    n, exponent = exact
+    mantissa, term_exponent = _evaluation_dyadic(term)
+
+    if term_exponent == exponent
+        return n + mantissa, exponent
+    elseif term_exponent > exponent
+        return n + (BigInt(mantissa) << (term_exponent - exponent)), exponent
+    else
+        return (n << (exponent - term_exponent)) + mantissa, term_exponent
+    end
+end
+
 function _add_evaluation_term(value::T, term::T, exact) where {T<:_EvaluationFloat}
     total = value + term
 
     if exact === missing || !isfinite(term)
         return total, missing
-    elseif exact isa Rational{BigInt}
-        return total, iszero(term) ? exact : exact + Rational{BigInt}(term)
+    elseif exact isa Tuple{BigInt,Int}
+        return total, _add_evaluation_dyadic(exact, term)
     end
 
     # FastTwoSum with the larger operand first. If the residual is zero, the
@@ -552,24 +574,25 @@ function _add_evaluation_term(value::T, term::T, exact) where {T<:_EvaluationFlo
         return total, nothing
     end
 
-    return total, Rational{BigInt}(value) + Rational{BigInt}(term)
+    mantissa, exponent = _evaluation_dyadic(value)
+    return total, _add_evaluation_dyadic((BigInt(mantissa), exponent), term)
 end
 
 _finish_evaluation_sum(value, exact) = value
 
-function _finish_evaluation_sum(value::T, exact::Rational{BigInt}) where {T<:_EvaluationFloat}
-    n, d = numerator(exact), denominator(exact)
-    # The sum is dyadic and its denominator cannot exceed that of the smallest
-    # subnormal of T. Round the integer significand before binary scaling to
-    # avoid double rounding through BigFloat or overflow converting n directly.
+function _finish_evaluation_sum(value::T, exact::Tuple{BigInt,Int}) where {T<:_EvaluationFloat}
+    n, exponent = exact
+    # Each term's exponent is at least that of the smallest subnormal of T.
+    # Round the integer significand before binary scaling to avoid double
+    # rounding or overflow when converting n directly.
     shift = max(0, ndigits(abs(n); base = 2) - precision(T))
     significand = round(BigInt, n // (BigInt(1) << shift))
-    return ldexp(T(significand), shift - trailing_zeros(d))
+    return ldexp(T(significand), exponent + shift)
 end
 
 function _evaluate_pbf(f::PBO.PBF{VI,T}, state) where {T}
     value = zero(T)
-    exact = nothing
+    exact = value isa _EvaluationFloat ? nothing : missing
 
     for (term, coefficient) in f
         term_value = coefficient

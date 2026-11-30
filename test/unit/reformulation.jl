@@ -158,6 +158,9 @@ function test_expansion_evaluation_arithmetic()
     f32 = PBO.PBF{VI,Float32}(x => 3.0f0)
     @test ToQUBO._evaluate_pbf(f32, _ -> 0.5) === 1.5
     @test ToQUBO._evaluate_pbf(PBO.PBF{VI,Float32}(), Int[]) === 0.0f0
+    integer = PBO.PBF{VI,Int}(x => 1, y => 1, VI(3) => 1)
+    integer_state = Dict(first(term) => v for ((term, _), v) in zip(integer, (1.0, 2.0^-53, 2.0^-53)))
+    @test ToQUBO._evaluate_pbf(integer, integer_state) === 1.0
 
     return nothing
 end
