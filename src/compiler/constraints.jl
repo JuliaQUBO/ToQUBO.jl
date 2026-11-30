@@ -175,13 +175,14 @@ function _inequality_residual(
     arch::AbstractArchitecture;
     quadratic = true,
 ) where {T}
-    g, lost = f isa SAF{T} ? _parse_affine_inequality(model, f, s) :
+    recover_affine = f isa SAF{T} && arch isa GenericArchitecture
+    g, lost = recover_affine ? _parse_affine_inequality(model, f, s) :
               (_parse(model, f, s, arch), false)
     discretize = Attributes.discretize(model)
     discretize && _discretize!(g)
     bounds = PBO.bounds(g)
 
-    if f isa SAF{T}
+    if recover_affine
         return _prepare_affine_inequality(model, f, s, g, bounds, discretize, lost; quadratic)
     end
     return (; g, bounds, recovered = nothing)
@@ -229,9 +230,8 @@ function _prepare_affine_inequality(
     elseif redundant && !(quadratic && _affine_square_needs_check(T, raw_q, l_q, u_q, discretize))
         return (; g, bounds, recovered = nothing)
     else
-        # Retain a genuinely redundant row if requested. For quadratic
-        # penalties, verify its exact residual and the selected encoding.
-        quadratic || return (; g, bounds, recovered = nothing)
+        # Retain a genuinely redundant row if requested. Keep its exact
+        # residual so the selected method cannot receive a false bound.
         q = raw_q
     end
     if discretize && !isempty(q)
@@ -374,7 +374,7 @@ function _checked_affine_inequality(model, ci, f, s, arch)
     if isnothing(residual)
         reason = quadratic ?
                  "The recovered residual or its bounds cannot be represented exactly." :
-                 "The rounded bound changes the constraint classification and recovery requires a quadratic penalty."
+                 "The selected penalty method cannot preserve the exact residual and classification."
         _affine_inequality_precision_error!(model, ci, reason)
     end
     return residual

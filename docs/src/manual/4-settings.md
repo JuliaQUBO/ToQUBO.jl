@@ -17,8 +17,8 @@ ToQUBO.Attributes.IgnoreFeasibleConstraints
 ToQUBO.Attributes.ErrorInfeasibleConstraints
 ```
 
-ToQUBO checks finite affine inequalities in exact arithmetic when a
-bound suggests redundancy or infeasibility, comes close to zero after
+With the default architecture, ToQUBO checks finite affine inequalities
+in exact arithmetic when a bound suggests redundancy or infeasibility, comes close to zero after
 cancellation, or an IEEE floating-point operation loses an entire term
 during parsing. If the rounded bound is in dispute, the exact source
 determines the feasibility classification. To recover a quadratic
@@ -28,8 +28,9 @@ inequality, preserving the feasible Boolean assignments.
 Recovery verifies the slack range and the representability of the penalty.
 The same checks apply if a redundant row is retained and its coefficient
 scale makes square rounding possible. A failed check reports a compilation
-error. For nonquadratic methods, the original residual magnitude is kept
-and a misleading redundancy or infeasibility classification raises an error.
+error. Nonquadratic methods retain the original residual magnitude. When
+its exact representation cannot resolve a changed classification, ToQUBO
+reports a compilation error.
 
 ## Solve-Result Feasibility
 

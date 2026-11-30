@@ -817,7 +817,8 @@ function _is_exact_scalar_discretization(
     arch::AbstractArchitecture,
 )::Bool where {T}
     !Attributes.discretize(model) && return true
-    is_affine_inequality = f isa SAF{T} && s isa Union{LT{T},GT{T}}
+    is_affine_inequality = f isa SAF{T} && s isa Union{LT{T},GT{T}} &&
+                           arch isa GenericArchitecture
     g_raw, lost = is_affine_inequality ? _parse_affine_inequality(model, f, s) :
                   (_parse(model, f, s, arch), false)
     g_disc = copy(g_raw)

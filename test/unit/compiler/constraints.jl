@@ -314,6 +314,20 @@ function test_compiler_constraints_feasibility_actions()
     return nothing
 end
 
+struct _ScaledAffineTestArchitecture <: QUBOTools.AbstractArchitecture end
+
+function ToQUBO.Compiler.parse!(
+    model::ToQUBO.Optimizer{T},
+    g::PBO.PBF{VI,T},
+    f::MOI.ScalarAffineFunction{T},
+    s::MOI.LessThan{T},
+    ::_ScaledAffineTestArchitecture,
+) where {T}
+    ToQUBO.Compiler.parse!(model, g, f, s, ToQUBO.Compiler.GenericArchitecture())
+    map!(c -> 2c, g)
+    return nothing
+end
+
 function test_compiler_affine_inequality_bound_rounding()
     @testset "Affine inequality bound rounding" begin
         function fixture(
@@ -478,6 +492,41 @@ function test_compiler_affine_inequality_bound_rounding()
                 @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
             end
         end
+
+        # Preserve the existing parser dispatch for nondefault architectures.
+        model, ci = fixture([1.0], 0.0, MOI.LessThan(0.0))
+        MOI.set(model, Attributes.Architecture(), _ScaledAffineTestArchitecture())
+        MOI.set(model, Attributes.Discretize(), false)
+        MOI.optimize!(model)
+        x = only(MOI.get(model, MOI.ListOfVariableIndices()))
+        y = only(MOI.get(model, Attributes.VariableTargetVariables(), x))
+        p = model.g[ci]
+        @test p == PBO.PBF{VI,Float64}(y => 2.0)
+
+        # Inexact parsing can falsely make an always-feasible row seem
+        # infeasible. Retention must give the chosen method the exact residual.
+        fixed = ToQUBO.Optimizer{Float64}()
+        x, _ = MOI.add_constrained_variable(fixed, MOI.Integer())
+        y, _ = MOI.add_constrained_variable(fixed, MOI.Integer())
+        for v in (x, y)
+            MOI.add_constraint(fixed, v, MOI.Interval(1.0, 1.0))
+        end
+        z, _ = MOI.add_constrained_variable(fixed, MOI.ZeroOne())
+        row = MOI.ScalarAffineFunction(
+            [MOI.ScalarAffineTerm(large, x), MOI.ScalarAffineTerm(-1.0, y)],
+            -large,
+        )
+        ci = MOI.add_constraint(fixed, row, MOI.LessThan(-1.0))
+        MOI.set(fixed, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+        MOI.set(fixed, MOI.ObjectiveFunction{MOI.VariableIndex}(), z)
+        MOI.set(fixed, Attributes.ConstraintEncodingMethod(), ci, Attributes.UnbalancedPenalty())
+        MOI.set(fixed, Attributes.ConstraintEncodingPenaltyHint(), ci, 1.0)
+        MOI.set(fixed, Attributes.IgnoreFeasibleConstraints(), false)
+        MOI.set(fixed, Attributes.ErrorInfeasibleConstraints(), true)
+        MOI.set(fixed, Attributes.Warnings(), false)
+        MOI.optimize!(fixed)
+        @test MOI.get(fixed, Attributes.CompilationStatus()) == MOI.LOCALLY_SOLVED
+        @test isempty(fixed.g[ci])
 
         # The other endpoint controls the linear shortcut for a lower bound.
         model, ci = fixture([1.0, large], -large, MOI.GreaterThan(0.0))
