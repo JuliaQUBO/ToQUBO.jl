@@ -215,8 +215,7 @@ function _prepare_affine_inequality(
             return (; g, bounds, recovered = nothing)
         end
         if !redundant && infeasible == (lower_q > 0) &&
-           !_affine_square_needs_check(T, raw_q, l_q, u_q, discretize;
-               include_constant = discretize) &&
+           !_affine_square_needs_check(T, raw_q, l_q, u_q, discretize) &&
            _matches_exact_affine_bounds(g, bounds, raw_q, discretize)
             return (; g, bounds, recovered = nothing)
         end
@@ -254,15 +253,9 @@ function _matches_exact_affine_bounds(g, (l, u), raw_q, discretize)
     return _exact_rational(l) == l_q && _exact_rational(u) == u_q
 end
 
-function _affine_square_needs_check(::Type{T}, q, l, u, discretize; include_constant = true) where {T}
+function _affine_square_needs_check(::Type{T}, q, l, u, discretize) where {T}
     T <: AbstractFloat || return false
-    step = if include_constant
-        _pbf_all_coeff_gcd(q)
-    else
-        # With explicit real slack, a fine RHS alone does not make the
-        # variable coefficients large in units of their binary precision.
-        foldl(gcd, (c for (term, c) in q if !isempty(term)); init = zero(Rational{BigInt}))
-    end
+    step = _pbf_all_coeff_gcd(q)
     iszero(step) && return false
 
     # Discretization divides out the common step. Otherwise any odd
@@ -324,7 +317,25 @@ function _affine_bound_near_zero(g::PBO.PBF{VI,T}, (l, u)) where {T}
 end
 
 function _recover_affine_inequality(raw_q, s, lower_q, upper_q)
-    step = _pbf_all_coeff_gcd(raw_q)
+    # The nonconstant terms are integer multiples of their common step.
+    # Round the oriented constant up on that lattice before computing
+    # the covering threshold. This preserves the Boolean inequality.
+    step = foldl(gcd, (c for (term, c) in raw_q if !isempty(term));
+        init = zero(Rational{BigInt}))
+    if !iszero(step)
+        signed_step = s isa LT ? step : -step
+        offset = raw_q[nothing]
+        snapped = signed_step * ceil(BigInt, offset / signed_step)
+        if snapped != offset
+            raw_q = copy(raw_q)
+            raw_q[nothing] = snapped
+            shift = s isa LT ? snapped - offset : offset - snapped
+            lower_q += shift
+            upper_q += shift
+        end
+    else
+        step = _pbf_all_coeff_gcd(raw_q)
+    end
     complement_upper = step - lower_q
     if upper_q <= complement_upper
         return _cap_affine_inequality(raw_q, s, upper_q)

@@ -44,6 +44,24 @@ end
     return abs(a) >= abs(b) ? total - a != b : total - b != a
 end
 
+@inline function _affine_product_rounded(a::T, b::T, product::T) where {T<:Base.IEEEFloat}
+    (isfinite(a) && isfinite(b)) || return false
+    isfinite(product) || return true
+    (iszero(a) || iszero(b) || abs(a) == one(T) || abs(b) == one(T)) && return false
+
+    if T !== Float64
+        return Float64(a) * Float64(b) != Float64(product)
+    end
+
+    exact = _ieee_product_is_exact(a, b, product)
+    if isnothing(exact)
+        # Near underflow even the FMA error can underflow. Compare the
+        # exact images of the stored operands in that exceptional case.
+        return Rational{BigInt}(a) * Rational{BigInt}(b) != Rational{BigInt}(product)
+    end
+    return !exact
+end
+
 function _parse_affine!(
     model::Virtual.Model{T}, g::PBO.PBF{VI,T}, f::SAF{T}, ::Val{Track},
 ) where {T,Track}
@@ -59,8 +77,7 @@ function _parse_affine!(
             total = old + part
             if Track && !lost
                 lost = _affine_addition_rounded(old, part, total) ||
-                       (isfinite(c) && isfinite(weight) &&
-                        (!isfinite(part) || (iszero(part) && !iszero(c) && !iszero(weight))))
+                       _affine_product_rounded(c, weight, part)
             end
             g[term] = total
         end

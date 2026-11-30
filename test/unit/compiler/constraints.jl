@@ -482,6 +482,33 @@ function test_compiler_affine_inequality_bound_rounding()
             @test minimum(e.energy for e in entries) == -2
         end
 
+        # The variable expansion offset itself can round in multiplication.
+        product_model = ToQUBO.Optimizer{Float64}()
+        y, _ = MOI.add_constrained_variable(product_model, MOI.Integer())
+        w, _ = MOI.add_constrained_variable(product_model, MOI.ZeroOne())
+        MOI.add_constraint(product_model, y, MOI.Interval(3.0, 4.0))
+        c = 2.0^52 + 3.0
+        row = MOI.ScalarAffineFunction(
+            [MOI.ScalarAffineTerm(c, y), MOI.ScalarAffineTerm(-c, w)], 0.0,
+        )
+        MOI.add_constraint(product_model, row, MOI.LessThan(3.0 * 2.0^52 + 8.0))
+        objective = MOI.ScalarAffineFunction(
+            [MOI.ScalarAffineTerm(-1.0, y), MOI.ScalarAffineTerm(-1.0, w)], 0.0,
+        )
+        MOI.set(product_model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+        MOI.set(product_model, MOI.ObjectiveFunction{typeof(objective)}(), objective)
+        MOI.set(product_model, Attributes.Warnings(), false)
+        MOI.optimize!(product_model)
+        @test MOI.get(product_model, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]["certified"]
+        target = MOI.get(product_model, Attributes.TargetModel())
+        n_target = MOI.get(target, MOI.NumberOfVariables())
+        @test n_target <= 3
+        if n_target <= 3
+            entries = _enumerate_compiled_hamiltonian(product_model)
+            @test Set(e.decoded for e in entries if e.zero_penalty) == Set([(3, 1)])
+            @test minimum(e.energy for e in entries) == -4
+        end
+
         shifted = ToQUBO.Optimizer{Float64}()
         y, _ = MOI.add_constrained_variable(shifted, MOI.Integer())
         MOI.add_constraint(shifted, y, MOI.Interval(1.0, 2.0))
@@ -627,9 +654,20 @@ function test_compiler_affine_inequality_bound_rounding()
         @test MOI.get(coarse, MOI.RawStatusString()) == "Unrepresentable affine inequality"
 
         # Approximate slack on an unaffected residual is still allowed.
-        model, ci = fixture([1.0, 1.0], 0.0, MOI.LessThan(prevfloat(2.0)); slack_bits = 2)
+        model, ci = fixture([1.0, 1.0], 0.0, MOI.LessThan(1.25); slack_bits = 2)
         MOI.optimize!(model)
         @test !isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+
+        # A fine constant can lose the entire violation in the square even
+        # when the parsed coefficients and both bounds are exact.
+        for n in (1, 2)
+            model, ci = fixture(fill(1.0, n), 0.0, MOI.LessThan(prevfloat(Float64(n)));
+                slack_bits = 1)
+            check_only_all_ones_is_forbidden(model, ci, n)
+        end
+        model, _ = fixture([1.0, 1.0], 0.0, MOI.LessThan(prevfloat(2.0)); slack_bits = 2)
+        @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+        @test MOI.get(model, MOI.RawStatusString()) == "Unrepresentable affine inequality"
 
         # Without discretization the odd coefficient factor is still present
         # when squaring, despite the small span in GCD-normalized units.
