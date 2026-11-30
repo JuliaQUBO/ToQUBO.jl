@@ -237,9 +237,11 @@ change), ToQUBO falls back to [`ToQUBO.Attributes.LegacyPenalty`](@ref) for
 that coefficient and records the reason in
 [`ToQUBO.Attributes.PenaltyPolicyMetadata`](@ref).
 
-The heuristic sums traverse compiled monomials in pseudo-Boolean term order.
-They use the model's coefficient type, so floating-point rounding still
-applies. The order is independent of how the same term map was stored.
+The objective coefficient sum and the objective and penalty one-flip sums
+traverse compiled monomials in pseudo-Boolean term order. They use the model's
+coefficient type, so floating-point rounding still applies. Fractional penalty
+gaps and legacy fallback bounds can still vary with the traversal order used
+by PseudoBooleanOptimization.
 
 ```@docs
 ToQUBO.Attributes.UBPositivePenalty

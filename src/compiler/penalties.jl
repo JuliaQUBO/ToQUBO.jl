@@ -3040,8 +3040,11 @@ function _objective_range_penalty_factor(
 end
 
 # Sort a copy so both heuristic sums see the same monomial order across PBF
-# dictionary layouts. PBO compares terms by degree and then by variable.
-_ordered_heuristic_terms(f::PBO.PBF) = sort!(collect(f); by = first, lt = PBO.varlt)
+# dictionary layouts. PBO compares terms by degree and then by variable, and
+# some supported versions return nothing when comparing equal terms.
+function _ordered_heuristic_terms(f::PBO.PBF)
+    return sort!(collect(f); by = first, lt = (a, b) -> PBO.varlt(a, b) === true)
+end
 
 # One-flip change bounds of a pseudo-Boolean function (Ayodele 2022,
 # arXiv:2206.11040, Eq. 14 generalized to arbitrary degree): every monomial is

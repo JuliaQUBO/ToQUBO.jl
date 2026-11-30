@@ -475,6 +475,11 @@ function test_compiler_penalty_heuristic_term_order()
             @test inferred["selected_policy"] == string(nameof(typeof(policy)))
             @test MOI.get(model, Attributes.ConstraintEncodingPenalty(), c) == 5.0
             @test inferred["penalty"] == 5.0
+
+            # MOMC and MOC also call this entry point for penalty polynomials.
+            # Use the same nonassociative term map to test that separate route.
+            increase, _ = ToQUBO.Compiler._flip_values(model.f)
+            @test increase[x] == 4.0
         end
     end
 
