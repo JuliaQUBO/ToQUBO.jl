@@ -1133,6 +1133,34 @@ function constraint(
 end
 
 
+function _verify_native_quadratic_redundancy!(
+    model::Virtual.Model{T},
+    ci::CI,
+    f::SQF{T},
+    s::Union{LT{T},GT{T}},
+    arch::AbstractArchitecture,
+    context::_ConstraintFeasibilityContext,
+) where {T}
+    if arch isa GenericArchitecture && context isa _DirectConstraintContext
+        rhs = s isa LT{T} ? s.upper : s.lower
+        isfinite(rhs) || return nothing
+
+        # The rounded residual can hide a violation during parsing,
+        # discretization or summation. Prove redundancy from the source.
+        verified, _ = _verify_omitted_constraint_satisfied_rational(model, ci, f, s)
+        if !verified
+            compilation_error!(
+                model,
+                "Cannot verify redundancy of quadratic inequality $(ci.value) in exact " *
+                "arithmetic; the rounded bound may hide a source violation";
+                status = "Quadratic inequality redundancy could not be verified in exact arithmetic",
+            )
+        end
+    end
+
+    return nothing
+end
+
 @doc raw"""
     constraint(
         model::Virtual.Model{T},
@@ -1189,6 +1217,7 @@ function constraint(
     l, u = PBO.bounds(g)
 
     if u <= zero(T) # Always feasible
+        _verify_native_quadratic_redundancy!(model, ci, f, s, arch, context)
         if _handle_feasible_constraint(
             model,
             _constraint_message("Always-feasible", f, "<=", s.upper),
@@ -1311,6 +1340,7 @@ function constraint(
     l, u = PBO.bounds(g)
 
     if l >= zero(T) # Always feasible
+        _verify_native_quadratic_redundancy!(model, ci, f, s, arch, context)
         if _handle_feasible_constraint(
             model,
             _constraint_message("Always-feasible", f, ">=", s.lower),

@@ -252,6 +252,48 @@ function test_compiler_constraints_quadratic_greater_than_always_feasible()
     return nothing
 end
 
+function test_compiler_quadratic_inequality_bound_rounding()
+    # Every input coefficient is exactly representable in Float64. The
+    # positive unit term can be lost in the bound sum, or while combining
+    # diagonal and affine contributions to the same encoded monomial.
+    limit = 2.0^54
+    for discretize in (false, true), sign in (1.0, -1.0), diagonal in (false, true)
+        for (margin, ignore_feasible) in ((0.0, true), (0.0, false), (4.0, true))
+            model = ToQUBO.Optimizer{Float64}()
+            (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
+            quad_term = diagonal ? MOI.ScalarQuadraticTerm(2.0 * sign * limit, y, y) :
+                        MOI.ScalarQuadraticTerm(sign, x, y)
+            affine_term = MOI.ScalarAffineTerm(sign * (diagonal ? 1.0 : limit), y)
+            f = MOI.ScalarQuadraticFunction([quad_term], [affine_term], 0.0)
+            rhs = sign * (limit + margin)
+            s = sign > 0 ? MOI.LessThan(rhs) : MOI.GreaterThan(rhs)
+            ci = MOI.add_constraint(model, f, s)
+            obj = MOI.ScalarAffineFunction(
+                [MOI.ScalarAffineTerm(-1.0, x), MOI.ScalarAffineTerm(-1.0, y)],
+                0.0,
+            )
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(model, MOI.ObjectiveFunction{typeof(obj)}(), obj)
+            MOI.set(model, Attributes.Discretize(), discretize)
+            MOI.set(model, Attributes.IgnoreFeasibleConstraints(), ignore_feasible)
+            MOI.set(model, Attributes.Warnings(), false)
+
+            if iszero(margin)
+                @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+                @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+                @test occursin("redundancy", MOI.get(model, MOI.RawStatusString()))
+            else
+                MOI.optimize!(model)
+                @test isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+                metadata = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+                @test metadata["sufficient_bound"]["certified"] === true
+            end
+        end
+    end
+
+    return nothing
+end
+
 function test_compiler_constraints_feasibility_actions()
     model = ToQUBO.Virtual.Model{Float64}()
     arch  = ToQUBO.Compiler.GenericArchitecture()
@@ -1474,6 +1516,7 @@ function test_compiler_constraints()
         test_compiler_constraints_linear_penalty()
         test_compiler_constraints_linear_penalty_requires_hint()
         test_compiler_constraints_sign_definite_penalty()
+        test_compiler_quadratic_inequality_bound_rounding()
         test_compiler_constraints_quadratic_greater_than_always_feasible()
         test_compiler_constraints_feasibility_actions()
         test_compiler_affine_inequality_bound_rounding()
