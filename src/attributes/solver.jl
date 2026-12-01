@@ -243,17 +243,7 @@ function MOI.get(model::Virtual.Model{T}, vp::MOI.VariablePrimal, x::VI) where {
         return zero(T)
     else
         v = model.source[x]
-        s = zero(T)
-
-        for (ω, c) in Virtual.expansion(v)
-            for y in ω
-                c *= MOI.get(model.optimizer, vp, y)
-            end
-
-            s += c
-        end
-
-        return s
+        return _evaluate_pbf(Virtual.expansion(v), y -> MOI.get(model.optimizer, vp, y))
     end
 end
 

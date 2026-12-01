@@ -508,11 +508,15 @@ function _normalize_candidate_assignment(model::Virtual.Model{T}, raw) where {T}
 
         cand_t = Dict{VI,T}()
         cand_q = Dict{VI,Rational{BigInt}}()
+        invalid_value = false
+        duplicate_key = false
 
+        # Report invalid keys first, then invalid values, conflicting aliases,
+        # unknown variables, and missing variables, regardless of iteration order.
         for (k, v) in Attributes._incumbent_entries(raw)
             vi = if k isa VI
                 k
-            elseif k isa Integer && !(k isa Bool)
+            elseif Attributes._is_incumbent_integer_key(k)
                 VI(Int(k))
             elseif !(k isa Number) && hasproperty(k, :index) && getproperty(k, :index) isa VI
                 _resolve_jump_variable_key(model, k)
@@ -522,16 +526,23 @@ function _normalize_candidate_assignment(model::Virtual.Model{T}, raw) where {T}
 
             vt, vq = _normalize_candidate_value(T, v)
             if isnothing(vq)
-                return nothing, nothing, "Candidate assignment contains invalid or non-finite numeric values"
+                invalid_value = true
+                continue
             end
 
             if haskey(cand_q, vi) && cand_q[vi] != vq
-                return nothing, nothing, "Candidate assignment contains duplicate variable keys"
+                duplicate_key = true
+                continue
             end
 
             cand_t[vi] = vt
             cand_q[vi] = vq
         end
+
+        invalid_value &&
+            return nothing, nothing, "Candidate assignment contains invalid or non-finite numeric values"
+        duplicate_key &&
+            return nothing, nothing, "Candidate assignment contains duplicate variable keys"
 
         for vi in keys(cand_q)
             if !(vi in source_set)
@@ -2050,6 +2061,21 @@ function _certify_penalty_function_rational(
     return ϵ_q, nothing
 end
 
+_invalid_penalty_coefficient(kind, id) =
+    (false, "Penalty polynomial coefficient on $(kind) $(id) is not finite")
+
+_inexact_penalty_product(kind, id) =
+    (false, "Scaled penalty term on $(kind) $(id) lost precision or overflowed in floating-point arithmetic")
+
+function _penalty_product_failure(terms, invalid_coefficient, kind, id)
+    # Check for the higher-priority coefficient failure only when a product has
+    # already failed. Successful exact-scaling checks keep their single pass.
+    if any(term -> invalid_coefficient(last(term)), terms)
+        return _invalid_penalty_coefficient(kind, id)
+    end
+    return _inexact_penalty_product(kind, id)
+end
+
 function _verify_penalty_scaling_exact(
     p::PBO.PBF{VI,T},
     coeff,
@@ -2063,29 +2089,54 @@ function _verify_penalty_scaling_exact(
     if T <: _FastIEEE && coeff isa T
         # Same decisions as the loop below: c is non-finite exactly when its exact
         # rational is unavailable, and T(coeff) == coeff here.
-        for (_, c) in _term_slots(p)
-            isfinite(c) ||
-                return false, "Penalty polynomial coefficient on $(kind) $(id) is not finite"
+        terms = _term_slots(p)
+        for (_, c) in terms
+            isfinite(c) || return _invalid_penalty_coefficient(kind, id)
             prod_t = coeff * c
             exact = _ieee_product_is_exact(coeff, c, prod_t)
             if isnothing(exact)
                 exact = isfinite(prod_t) && _exact_rational(prod_t) == coeff_q * _exact_rational(c)
             end
-            exact || return false,
-            "Scaled penalty term on $(kind) $(id) lost precision or overflowed in floating-point arithmetic"
+            exact || return _penalty_product_failure(terms, !isfinite, kind, id)
         end
         return true, nothing
     end
 
-    for (_, c) in p
-        cq = _exact_rational(c)
-        isnothing(cq) &&
-            return false, "Penalty polynomial coefficient on $(kind) $(id) is not finite"
-        prod_t = T(coeff) * c
-        if !isfinite(prod_t) || _exact_rational(prod_t) != coeff_q * cq
-            return false,
-            "Scaled penalty term on $(kind) $(id) lost precision or overflowed in floating-point arithmetic"
+    invalid_coefficient(c) = isnothing(_exact_rational(c))
+    try
+        for (_, c) in p
+            cq = _exact_rational(c)
+            isnothing(cq) && return _invalid_penalty_coefficient(kind, id)
+            prod_t = T(coeff) * c
+            if !isfinite(prod_t) || _exact_rational(prod_t) != coeff_q * cq
+                return _penalty_product_failure(p, invalid_coefficient, kind, id)
+            end
         end
+    catch err
+        # Fixed-width arithmetic can throw before reaching an invalid coefficient
+        # or an inexact product. Either diagnostic takes priority over the exception.
+        err isa Union{InexactError,OverflowError} || rethrow()
+        any(term -> invalid_coefficient(last(term)), p) &&
+            return _invalid_penalty_coefficient(kind, id)
+        narrowed_coeff = try
+            T(coeff)
+        catch conversion_error
+            conversion_error isa Union{InexactError,OverflowError} || rethrow()
+            nothing
+        end
+        isnothing(narrowed_coeff) && rethrow()
+        for (_, c) in p
+            prod_t = try
+                narrowed_coeff * c
+            catch product_error
+                product_error isa Union{InexactError,OverflowError} || rethrow()
+                continue
+            end
+            if !isfinite(prod_t) || _exact_rational(prod_t) != coeff_q * _exact_rational(c)
+                return _inexact_penalty_product(kind, id)
+            end
+        end
+        rethrow()
     end
 
     return true, nothing
@@ -2657,7 +2708,7 @@ function _verify_stored_coefficients_can_establish_bound(
     check_assembly_in_precheck = true
 
     for (ci, g) in _ordered_pairs(model.g)
-        ϵ, _ = _positive_penalty_gap(g)
+        ϵ, _ = _positive_penalty_gap(model, g)
         ϵ_q, reason = _certify_penalty_function_rational(model, "constraint", ci, g, ϵ, arch)
         isnothing(ϵ_q) && return false, reason
 
@@ -2690,7 +2741,7 @@ function _verify_stored_coefficients_can_establish_bound(
     end
 
     for (vi, h) in _ordered_pairs(model.h)
-        ϵ, _ = _positive_penalty_gap(h)
+        ϵ, _ = _positive_penalty_gap(model, h)
         ϵ_q, reason = _certify_penalty_function_rational(model, "variable", vi, h, ϵ, arch)
         isnothing(ϵ_q) && return false, reason
 
@@ -2723,7 +2774,7 @@ function _verify_stored_coefficients_can_establish_bound(
     end
 
     for (ci, s) in _ordered_pairs(model.s)
-        ϵ, _ = _positive_penalty_gap(s)
+        ϵ, _ = _positive_penalty_gap(model, s)
         ϵ_q, reason =
             _certify_penalty_function_rational(model, "slack_variable", ci, s, ϵ, arch)
         isnothing(ϵ_q) && return false, reason
@@ -3054,16 +3105,24 @@ function _objective_range_penalty_factor(
     return scale * sign * ((range + offset) / ϵ)
 end
 
+# Sort a copy so both heuristic sums see the same monomial order across PBF
+# dictionary layouts. PBO compares terms by degree and then by variable, and
+# some supported versions return nothing when comparing equal terms.
+function _ordered_heuristic_terms(f::PBO.PBF)
+    return sort!(collect(f); by = first, lt = (a, b) -> PBO.varlt(a, b) === true)
+end
+
 # One-flip change bounds of a pseudo-Boolean function (Ayodele 2022,
 # arXiv:2206.11040, Eq. 14 generalized to arbitrary degree): every monomial is
 # credited to each variable it contains, so `increase[v]`/`decrease[v]` bound
 # the objective gain/loss of flipping `v` with all other variables free.
-function _flip_values(f::PBO.PBF{VI,T}) where {T}
+_flip_values(f::PBO.PBF{VI,T}) where {T} = _flip_values(_ordered_heuristic_terms(f), T)
+
+function _flip_values(terms, ::Type{T}) where {T}
     increase = Dict{VI,T}()
     decrease = Dict{VI,T}()
 
-    # Slot order equals PBF iteration order, so floating-point sums are unchanged.
-    for (ω, c) in _term_slots(f)
+    for (ω, c) in terms
         isempty(ω) && continue
 
         if length(ω) == 1
@@ -3098,12 +3157,13 @@ function _min_positive_flip(p::PBO.PBF{VI,T}) where {T}
 end
 
 function _objective_penalty_scan(f::PBO.PBF{VI,T}) where {T}
+    terms = _ordered_heuristic_terms(f)
     coefficient_sum = zero(T)
     has_negative = false
     max_coefficient = typemin(T)
     term_count = 0
 
-    for (ω, c) in _term_slots(f)
+    for (ω, c) in terms
         isempty(ω) && continue
 
         term_count += 1
@@ -3112,7 +3172,7 @@ function _objective_penalty_scan(f::PBO.PBF{VI,T}) where {T}
         max_coefficient = max(max_coefficient, c)
     end
 
-    increase, decrease = _flip_values(f)
+    increase, decrease = _flip_values(terms, T)
     vlm = typemin(T)
 
     for w in Iterators.flatten((values(increase), values(decrease)))
@@ -3232,12 +3292,25 @@ function _is_integer_valued(p::PBO.PBF)
     return true
 end
 
-function _positive_penalty_gap(p::PBO.PBF{VI,T}) where {T}
+function _positive_penalty_gap(model::Virtual.Model, p::PBO.PBF{VI,T}) where {T}
     if _is_integer_valued(p)
         return one(T), "integer_valued_penalty"
-    else
-        return PBO.mingap(p), "pbo_mingap"
     end
+
+    if Attributes.stable_compilation(model) && T <: AbstractFloat
+        tol = T(1e-6)
+        if all(isfinite, values(p))
+            # PBO's relaxed GCD is order-dependent. Include the constant term
+            # and fix both the coefficient order and the reduction grouping.
+            coefficients = sort!(collect(values(p)))
+            gap = foldl((x, y) -> PBO.relaxedgcd(x, y; tol), coefficients)
+            return gap, "pbo_mingap"
+        end
+
+        return PBO.mingap(p; tol), "pbo_mingap"
+    end
+
+    return PBO.mingap(p), "pbo_mingap"
 end
 
 function _inferred_penalty_factor(
@@ -3354,7 +3427,7 @@ function _infer_and_record_penalty_factor(
     kind::String,
     id::Integer,
 )
-    ϵ, gap_source = _positive_penalty_gap(p)
+    ϵ, gap_source = _positive_penalty_gap(model, p)
     fallback_count = length(context["fallbacks"])
     ρ = _inferred_penalty_factor(
         model,
@@ -3395,7 +3468,7 @@ function _evaluate_applied_penalty_sufficiency(
     id = ref.value
     policy = Attributes.penalty_policy(model)
     objective_bounds = context["objective_bounds"]
-    ϵ, gap_source = _positive_penalty_gap(p)
+    ϵ, gap_source = _positive_penalty_gap(model, p)
     ϵ_json = isfinite(ϵ) ? ϵ : nothing
     coeff_json = (!isnothing(applied_coeff) && isfinite(applied_coeff)) ? applied_coeff : nothing
     scale_json = (!isnothing(scale) && isfinite(scale)) ? scale : nothing
@@ -3644,7 +3717,11 @@ function penalties!(model::Virtual.Model{T}, arch::AbstractArchitecture) where {
     σ = MOI.get(model, MOI.ObjectiveSense()) === MOI.MAX_SENSE ? -1 : 1
 
     δ = PBO.maxgap(model.f)
-    scan = _objective_penalty_scan(model.f)
+    scan = if Attributes.penalty_policy(model) isa _HEURISTIC_PENALTY_POLICIES
+        _objective_penalty_scan(model.f)
+    else
+        nothing
+    end
     context = _penalty_context(model, arch)
 
     for (ci, g) in _ordered_pairs(model.g)
