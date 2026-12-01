@@ -23,7 +23,10 @@ However, using Julia's multiple dispatch paradigm, it's possible to extend the q
 
 ### Stable Quadratization
 
-The quadratization of a PBF does not guarantee that the resulting function will always be the same, as the order of terms can be different each time. This can be an issue in some situations where a deterministic output is required.
-
-With said that, we have introduced the concept of Stable Quadratization, where the terms of the PBF are sorted, guaranteeing that the resulting PBF will be the same every time.
-We have defined it as an attribute of the compiler, with the  [`ToQUBO.Attributes.StableQuadratization`](@ref) flag.
+By default, quadratization can assign different auxiliary indices when the same
+pseudo-Boolean terms arrive in a different order. Enable
+[`ToQUBO.Attributes.StableQuadratization`](@ref) to process those terms in sorted
+order. [`ToQUBO.Attributes.StableCompilation`](@ref) also enables this behavior.
+For a fixed expanded polynomial, variable numbering, objective sense and
+PseudoBooleanOptimization version, a given built-in method produces the same
+Hamiltonian coefficient map regardless of the starting term order.
