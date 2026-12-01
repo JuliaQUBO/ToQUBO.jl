@@ -145,6 +145,12 @@ verified incumbent. Supply the candidate assignment via
 `ObjectiveRangePenalty(incumbent)`, [`ToQUBO.Attributes.PenaltyIncumbent`](@ref),
 or [`ToQUBO.Attributes.VariablePenaltyIncumbent`](@ref).
 
+When an incumbent dictionary has multiple errors, ToQUBO gives invalid keys
+the highest priority, followed by invalid numeric values, conflicting aliases
+for the same variable, unknown source variables, and missing source variables.
+An integer key outside the machine integer range is invalid. Dictionary
+iteration order does not affect the diagnostic.
+
 #### Finite-Domain Sufficient Condition and Limits
 
 For minimization over a finite encoded binary domain ``y \in \{0, 1\}^m``, let
@@ -236,6 +242,12 @@ not hold (for example, a negative objective coefficient under
 change), ToQUBO falls back to [`ToQUBO.Attributes.LegacyPenalty`](@ref) for
 that coefficient and records the reason in
 [`ToQUBO.Attributes.PenaltyPolicyMetadata`](@ref).
+
+The objective coefficient sum and the objective and penalty one-flip sums
+traverse compiled monomials in pseudo-Boolean term order. They use the model's
+coefficient type, so floating-point rounding still applies. Fractional penalty
+gaps and legacy fallback bounds can still vary with the traversal order used
+by PseudoBooleanOptimization.
 
 ```@docs
 ToQUBO.Attributes.UBPositivePenalty
