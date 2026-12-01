@@ -52,6 +52,12 @@ keyed by integer target ids, string target ids, or `MOI.VariableIndex` values.
 For a live `ToQUBO.Optimizer`, the result is keyed by `MOI.VariableIndex`. For
 serialized metadata or a `QUBOTools.AbstractModel`, the result is keyed by
 integer source variable ids.
+
+When the running sum and all term products use the same `Float16`, `Float32`,
+or `Float64` type, finite products are summed exactly and rounded once.
+Serialized expansions can start from integer zero for this calculation.
+Individual products use ordinary multiplication. Mixed numeric types and
+nonfinite products use ordinary addition throughout.
 """
 function project_original_state end
 
@@ -518,8 +524,75 @@ function _state_value(state::AbstractDict, vi::VI)
     end
 end
 
+const _EvaluationFloat = Union{Float16,Float32,Float64}
+
+# Track the ordinary fold as well, so encountering a different product type or
+# a nonfinite term retains the original arithmetic for the entire evaluation.
+# 'nothing' means the ordinary partial sum is exact, and 'missing' disables
+# exact summation.
+_add_evaluation_term(value, term, exact) = (value + term, missing)
+
+# Serialized evaluation starts at the integer zero before the first term.
+_add_evaluation_term(value::Int, term::_EvaluationFloat, ::Nothing) =
+    (value + term, iszero(value) && isfinite(term) ? nothing : missing)
+
+function _evaluation_dyadic(x::T) where {T<:_EvaluationFloat}
+    fraction, exponent = frexp(x)
+    mantissa = Int64(ldexp(fraction, precision(T)))
+    # Strip exact factors of two, including those in subnormal significands.
+    zeros = trailing_zeros(mantissa)
+    return mantissa >> zeros, exponent - precision(T) + zeros
+end
+
+function _add_evaluation_dyadic(exact::Tuple{BigInt,Int}, term::_EvaluationFloat)
+    iszero(term) && return exact
+    n, exponent = exact
+    mantissa, term_exponent = _evaluation_dyadic(term)
+
+    if term_exponent == exponent
+        return n + mantissa, exponent
+    elseif term_exponent > exponent
+        return n + (BigInt(mantissa) << (term_exponent - exponent)), exponent
+    else
+        return (n << (exponent - term_exponent)) + mantissa, term_exponent
+    end
+end
+
+function _add_evaluation_term(value::T, term::T, exact) where {T<:_EvaluationFloat}
+    total = value + term
+
+    if exact === missing || !isfinite(term)
+        return total, missing
+    elseif exact isa Tuple{BigInt,Int}
+        return total, _add_evaluation_dyadic(exact, term)
+    end
+
+    # FastTwoSum with the larger operand first. If the residual is zero, the
+    # rounded total still represents the complete sum without allocation.
+    large, small = abs(value) >= abs(term) ? (value, term) : (term, value)
+    if isfinite(total) && total - large == small
+        return total, nothing
+    end
+
+    mantissa, exponent = _evaluation_dyadic(value)
+    return total, _add_evaluation_dyadic((BigInt(mantissa), exponent), term)
+end
+
+_finish_evaluation_sum(value, exact) = value
+
+function _finish_evaluation_sum(value::T, exact::Tuple{BigInt,Int}) where {T<:_EvaluationFloat}
+    n, exponent = exact
+    # Each term's exponent is at least that of the smallest subnormal of T.
+    # Round the integer significand before binary scaling to avoid double
+    # rounding or overflow when converting n directly.
+    shift = max(0, ndigits(abs(n); base = 2) - precision(T))
+    significand = round(BigInt, n // (BigInt(1) << shift))
+    return ldexp(T(significand), exponent + shift)
+end
+
 function _evaluate_pbf(f::PBO.PBF{VI,T}, state) where {T}
     value = zero(T)
+    exact = value isa _EvaluationFloat ? nothing : missing
 
     for (term, coefficient) in f
         term_value = coefficient
@@ -530,14 +603,15 @@ function _evaluate_pbf(f::PBO.PBF{VI,T}, state) where {T}
             end
         end
 
-        value += term_value
+        value, exact = _add_evaluation_term(value, term_value, exact)
     end
 
-    return value
+    return _finish_evaluation_sum(value, exact)
 end
 
 function _evaluate_serialized_terms(terms::AbstractVector, state)
     value = 0
+    exact = nothing
 
     for term in terms
         term_value = term["coefficient"]
@@ -546,10 +620,10 @@ function _evaluate_serialized_terms(terms::AbstractVector, state)
             term_value *= _state_value(state, id)
         end
 
-        value += term_value
+        value, exact = _add_evaluation_term(value, term_value, exact)
     end
 
-    return value
+    return _finish_evaluation_sum(value, exact)
 end
 
 function _serialized_entry_encoded(entry::AbstractDict)
