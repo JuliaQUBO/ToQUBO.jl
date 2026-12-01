@@ -211,6 +211,11 @@ function _cache_qubo_backend!(
 end
 
 function _set_target_qubo_objective!(model::Virtual.Model{T}, f::SQF{T}) where {T}
+    if Attributes.stable_compilation(model)
+        # The copied vectors can contain duplicates. Preserve each key's
+        # accumulation order in both the target and the cached COO backend.
+        _sort_target_terms!(f.affine_terms, f.quadratic_terms, Base.Sort.MergeSort)
+    end
     model.target_model.objective_function = f
 
     return nothing

@@ -4,6 +4,15 @@
 ToQUBO.Attributes.StableCompilation
 ```
 
+`StableCompilation()` orders the target objective's affine terms by numeric
+target variable index and its quadratic terms by the lower and then the higher
+endpoint index. The order applies to the compiled target returned by
+`TargetModel()` and sent to the child optimizer. Coefficients and endpoint
+orientation are preserved. The already-QUBO shortcut keeps the input order
+within each set of repeated keys, including reversed endpoints of the same
+pair. The ordering guarantee applies to the emitted records. Floating-point
+reformulation and evaluation can still depend on their arithmetic order.
+
 ## Compiler Messages
 
 ```@docs
@@ -16,6 +25,21 @@ ToQUBO.Attributes.Warnings
 ToQUBO.Attributes.IgnoreFeasibleConstraints
 ToQUBO.Attributes.ErrorInfeasibleConstraints
 ```
+
+With the default architecture, ToQUBO checks finite affine inequalities
+in exact arithmetic when a bound suggests redundancy or infeasibility, comes close to zero after
+cancellation, or an IEEE floating-point sum or product
+rounds during parsing. If the rounded bound is in dispute, the exact source
+determines the feasibility classification. To recover a quadratic
+penalty, ToQUBO can cap coefficients in an equivalent Boolean covering
+inequality, preserving the feasible Boolean assignments.
+
+Recovery verifies the slack range and the representability of the penalty.
+The same checks apply if a redundant row is retained and its coefficient
+scale makes square rounding possible. A failed check reports a compilation
+error. Nonquadratic methods retain the original residual magnitude. When
+its exact representation cannot resolve a changed classification, ToQUBO
+reports a compilation error.
 
 ## Solve-Result Feasibility
 
@@ -116,6 +140,12 @@ sources, and any fallback reasons are exposed through
 [`ToQUBO.Attributes.PenaltyPolicyMetadata`](@ref) and the `"penalty_policy"`
 field in reformulation metadata.
 
+With [`ToQUBO.Attributes.StableCompilation`](@ref), ToQUBO estimates a
+fractional gap from finite floating-point coefficients in sorted numerical
+order, including the constant coefficient. The PBO relaxed GCD uses its
+usual tolerance of `1e-6` and provides an estimate. The exact certification checks
+still determine whether the estimated gap supports a sufficient bound.
+
 The precedence is:
 
 1. Explicit hints such as
@@ -144,6 +174,12 @@ the entire encoded domain with the independently evaluated objective of the
 verified incumbent. Supply the candidate assignment via
 `ObjectiveRangePenalty(incumbent)`, [`ToQUBO.Attributes.PenaltyIncumbent`](@ref),
 or [`ToQUBO.Attributes.VariablePenaltyIncumbent`](@ref).
+
+When an incumbent dictionary has multiple errors, ToQUBO gives invalid keys
+the highest priority, followed by invalid numeric values, conflicting aliases
+for the same variable, unknown source variables, and missing source variables.
+An integer key outside the machine integer range is invalid. Dictionary
+iteration order does not affect the diagnostic.
 
 #### Finite-Domain Sufficient Condition and Limits
 
@@ -236,6 +272,12 @@ not hold (for example, a negative objective coefficient under
 change), ToQUBO falls back to [`ToQUBO.Attributes.LegacyPenalty`](@ref) for
 that coefficient and records the reason in
 [`ToQUBO.Attributes.PenaltyPolicyMetadata`](@ref).
+
+The objective coefficient sum and the objective and penalty one-flip sums
+traverse compiled monomials in pseudo-Boolean term order. They use the model's
+coefficient type, so floating-point rounding still applies. Fractional penalty
+gaps and legacy fallback bounds can still vary with the traversal order used
+by PseudoBooleanOptimization.
 
 ```@docs
 ToQUBO.Attributes.UBPositivePenalty

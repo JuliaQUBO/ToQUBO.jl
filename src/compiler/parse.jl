@@ -32,23 +32,72 @@ function parse!(
     f::SAF{T},
     ::AbstractArchitecture,
 ) where {T}
-    Base.empty!(g)
+    _parse_affine!(model, g, f, Val(false))
+    return nothing
+end
 
+@inline function _affine_addition_rounded(a, b, total)
+    (isfinite(a) && isfinite(b)) || return false
+    isfinite(total) || return true
+    # With the larger magnitude first, FastTwoSum recovers the exact
+    # remainder. A mismatch detects partial as well as complete loss.
+    return abs(a) >= abs(b) ? total - a != b : total - b != a
+end
+
+@inline function _affine_product_rounded(a::T, b::T, product::T) where {T<:Base.IEEEFloat}
+    (isfinite(a) && isfinite(b)) || return false
+    isfinite(product) || return true
+    (iszero(a) || iszero(b) || abs(a) == one(T) || abs(b) == one(T)) && return false
+
+    if T !== Float64
+        return Float64(a) * Float64(b) != Float64(product)
+    end
+
+    exact = _ieee_product_is_exact(a, b, product)
+    if isnothing(exact)
+        # Near underflow even the FMA error can underflow. Compare the
+        # exact images of the stored operands in that exceptional case.
+        return Rational{BigInt}(a) * Rational{BigInt}(b) != Rational{BigInt}(product)
+    end
+    return !exact
+end
+
+function _parse_affine!(
+    model::Virtual.Model{T}, g::PBO.PBF{VI,T}, f::SAF{T}, ::Val{Track},
+) where {T,Track}
+    Base.empty!(g)
     sizehint!(g, length(f.terms) + 1)
+    lost = false
 
     for a in f.terms
         c = a.coefficient
-        x = a.variable
-        v = model.source[x]
-
-        for (ω, d) in Virtual.expansion(v)
-            g[ω] += c * d
+        for (term, weight) in Virtual.expansion(model.source[a.variable])
+            old = g[term]
+            part = c * weight
+            total = old + part
+            if Track && !lost
+                lost = _affine_addition_rounded(old, part, total) ||
+                       _affine_product_rounded(c, weight, part)
+            end
+            g[term] = total
         end
     end
 
-    g[nothing] += f.constant
+    old = g[nothing]
+    total = old + f.constant
+    g[nothing] = total
+    return lost || (Track && _affine_addition_rounded(old, f.constant, total))
+end
 
-    return nothing
+function _parse_affine_inequality(model::Virtual.Model{T}, f::SAF{T}, s) where {T}
+    g = PBO.PBF{VI,T}()
+    track = T <: Base.IEEEFloat
+    lost = _parse_affine!(model, g, f, Val(track))
+    rhs = s isa LT{T} ? s.upper : s.lower
+    old = g[nothing]
+    total = old - rhs
+    g[nothing] = total
+    return g, lost || (track && _affine_addition_rounded(old, -rhs, total))
 end
 
 function parse!(

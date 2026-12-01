@@ -168,6 +168,312 @@ function _combine_penalties(lhs, rhs)
     end
 end
 
+function _inequality_residual(
+    model::Virtual.Model{T},
+    f::Union{SAF{T},SQF{T},SNF},
+    s::Union{LT{T},GT{T}},
+    arch::AbstractArchitecture;
+    quadratic = true,
+) where {T}
+    recover_affine = f isa SAF{T} && arch isa GenericArchitecture
+    g, lost = recover_affine ? _parse_affine_inequality(model, f, s) :
+              (_parse(model, f, s, arch), false)
+    discretize = Attributes.discretize(model)
+    discretize && _discretize!(g)
+    bounds = PBO.bounds(g)
+
+    if recover_affine
+        return _prepare_affine_inequality(model, f, s, g, bounds, discretize, lost; quadratic)
+    end
+    return (; g, bounds, recovered = nothing)
+end
+
+function _prepare_affine_inequality(
+    model::Virtual.Model{T}, f, s, g, bounds, discretize, lost; quadratic = true,
+) where {T}
+    redundant = _affine_bound_is_redundant(bounds, s)
+    infeasible = _affine_bound_is_infeasible(bounds, s)
+    if !(redundant || infeasible || lost || _affine_bound_near_zero(g, bounds))
+        return (; g, bounds, recovered = nothing)
+    end
+    ignore = Attributes.ignore_feasible_constraints(model)
+    if redundant && ignore && _prove_binary_affine_redundancy(model, f, s)
+        return (; g, bounds, recovered = nothing)
+    end
+
+    raw_q = _parse_set_exact_rational(model, f, s)
+    if isnothing(raw_q)
+        # In particular, an infinite set endpoint has no rational image.
+        return (; g, bounds, recovered = nothing)
+    end
+    l_q, u_q = _pbf_bounds_rational(raw_q)
+    lower_q, upper_q = s isa LT{T} ? (l_q, u_q) : (-u_q, -l_q)
+    if upper_q > 0
+        if !quadratic
+            # These methods depend on the original residual magnitude.
+            (redundant || infeasible != (lower_q > 0)) && return nothing
+            return (; g, bounds, recovered = nothing)
+        end
+        if !redundant && infeasible == (lower_q > 0) &&
+           !_affine_square_needs_check(T, raw_q, l_q, u_q, discretize) &&
+           _matches_exact_affine_bounds(g, bounds, raw_q, discretize)
+            return (; g, bounds, recovered = nothing)
+        end
+        q = _recover_affine_inequality(raw_q, s, lower_q, upper_q)
+    elseif ignore
+        if redundant
+            return (; g, bounds, recovered = nothing)
+        end
+        # The exact source proves this row redundant. The rounded
+        # residual is not needed for omission or for a penalty.
+        return _materialize_affine_inequality(T, PBO.PBF{VI,Rational{BigInt}}())
+    elseif redundant && !(quadratic && _affine_square_needs_check(T, raw_q, l_q, u_q, discretize)) &&
+           _matches_exact_affine_bounds(g, bounds, raw_q, discretize)
+        return (; g, bounds, recovered = nothing)
+    else
+        # Retain a genuinely redundant row if requested. Keep its exact
+        # residual so the selected method cannot receive a false bound.
+        q = raw_q
+    end
+    if discretize && !isempty(q)
+        q = q / _pbf_all_coeff_gcd(q)
+    end
+    return _materialize_affine_inequality(T, q)
+end
+
+function _matches_exact_affine_bounds(g, (l, u), raw_q, discretize)
+    g_q = _pbf_to_rational(g)
+    isnothing(g_q) && return false
+
+    # A positive factor is part of discretization. A retained original
+    # residual must keep its magnitude when discretization is disabled.
+    matches = discretize ? _is_positive_rational_multiple(g_q, raw_q) : g_q == raw_q
+    matches || return false
+    l_q, u_q = _pbf_bounds_rational(g_q)
+    return _exact_rational(l) == l_q && _exact_rational(u) == u_q
+end
+
+function _affine_square_needs_check(::Type{T}, q, l, u, discretize) where {T}
+    T <: AbstractFloat || return false
+    step = _pbf_all_coeff_gcd(q)
+    iszero(step) && return false
+
+    # Discretization divides out the common step. Otherwise any odd
+    # factor in the integer significands is still present when squaring.
+    unit = discretize ? step :
+           (BigInt(1) << trailing_zeros(numerator(step))) // denominator(step)
+    span = abs(l) + abs(u)
+    span >= unit * (BigInt(1) << (precision(T) ÷ 2)) && return true
+    discretize && return false
+
+    # A retained row also includes the slack expansion. For a nonnegative
+    # slack bounded by the required span, the absolute sum of the augmented
+    # coefficients is at most three spans. Round this estimate up by a
+    # power of two to catch overflow of cross terms as well as squares.
+    return !isfinite(T(4span)^2) || iszero(T(unit)^2)
+end
+
+function _affine_bound_is_redundant((l, u), s)
+    return s isa LT ? u <= zero(u) : l >= zero(l)
+end
+
+function _affine_bound_is_infeasible((l, u), s)
+    return s isa LT ? l > zero(l) : u < zero(u)
+end
+
+function _prove_binary_affine_redundancy(model::Virtual.Model{T}, f::SAF{T}, s) where {T}
+    T <: _FastIEEE || return false
+    less_than = s isa LT{T}
+    rhs = less_than ? s.upper : s.lower
+    exact, endpoint = _ieee_int128_split(f.constant)
+    exact || return false
+    exact, rhs_int = _ieee_int128_split(rhs)
+    exact || return false
+
+    # Bound the original affine expression before subtracting the RHS.
+    # Each binary term contributes its own endpoint. This is conservative
+    # even when a source variable appears in more than one term.
+    for term in f.terms
+        _is_binary_source_variable(model, term.variable) || return false
+        exact, coefficient = _ieee_int128_split(term.coefficient)
+        exact || return false
+        part = less_than ? max(zero(Int128), coefficient) : min(zero(Int128), coefficient)
+        endpoint, overflow = Base.Checked.add_with_overflow(endpoint, part)
+        overflow && return false
+    end
+    return less_than ? endpoint <= rhs_int : endpoint >= rhs_int
+end
+
+function _affine_bound_near_zero(g::PBO.PBF{VI,T}, (l, u)) where {T}
+    T <: AbstractFloat || return false
+
+    # Either endpoint can select an incorrect shortcut after cancellation.
+    # Use a small endpoint relative to the opposing constant to trigger the
+    # exact source check even if the rounded sign looks nonredundant.
+    offset = g[nothing]
+    isfinite(offset) || return false
+    radius = 2 * length(g) * eps(offset)
+    return (offset < 0 && abs(u) <= radius) || (offset > 0 && abs(l) <= radius)
+end
+
+function _recover_affine_inequality(raw_q, s, lower_q, upper_q)
+    # The nonconstant terms are integer multiples of their common step.
+    # Round the oriented constant up on that lattice before computing
+    # the covering threshold. This preserves the Boolean inequality.
+    step = foldl(gcd, (c for (term, c) in raw_q if !isempty(term));
+        init = zero(Rational{BigInt}))
+    if !iszero(step)
+        signed_step = s isa LT ? step : -step
+        offset = raw_q[nothing]
+        snapped = signed_step * ceil(BigInt, offset / signed_step)
+        if snapped != offset
+            raw_q = copy(raw_q)
+            raw_q[nothing] = snapped
+            shift = s isa LT ? snapped - offset : offset - snapped
+            lower_q += shift
+            upper_q += shift
+        end
+    else
+        step = _pbf_all_coeff_gcd(raw_q)
+    end
+    complement_upper = step - lower_q
+    if upper_q <= complement_upper
+        return _cap_affine_inequality(raw_q, s, upper_q)
+    end
+
+    # On the exact lattice, the complement of g <= 0 is g >= step.
+    # If its threshold is smaller, cap that inequality and then undo
+    # the complement so the returned residual has the original sense.
+    signed_step = s isa LT ? step : -step
+    complement_upper <= 0 && return PBO.PBF{VI,Rational{BigInt}}(signed_step)
+    complement = -raw_q
+    complement[nothing] += signed_step
+    q = -_cap_affine_inequality(complement, s, complement_upper)
+    q[nothing] += signed_step
+    return q
+end
+
+function _cap_affine_inequality(raw_q, s, upper_q)
+    # Orient the residual as g <= 0, and write g = U - sum(w_i * z_i)
+    # with w_i >= 0 and each z_i a Boolean term or its complement.
+    # sum(w_i * z_i) >= U is equivalent after replacing every w_i > U
+    # by U. A selected capped term alone reaches the threshold.
+    direction = s isa LT ? 1 : -1
+    capped = PBO.PBF{VI,Rational{BigInt}}()
+    constant = upper_q
+    for (term, coefficient) in raw_q
+        isempty(term) && continue
+        weight = direction * coefficient
+        clipped = clamp(weight, -upper_q, upper_q)
+        clipped > 0 && (constant -= clipped)
+        capped[term] = direction * clipped
+    end
+    capped[nothing] = direction * constant
+    return capped
+end
+
+function _materialize_affine_inequality(::Type{T}, q) where {T}
+    g = sizehint!(PBO.PBF{VI,T}(), length(q))
+    l_q, u_q = _pbf_bounds_rational(q)
+    try
+        l, u = T(l_q), T(u_q)
+        (_exact_rational(l) == l_q && _exact_rational(u) == u_q) || return nothing
+        for (term, coefficient) in q
+            converted = T(coefficient)
+            _exact_rational(converted) == coefficient || return nothing
+            g[term] = converted
+        end
+        return (; g, bounds = (l, u), recovered = q)
+    catch err
+        (err isa InexactError || err isa OverflowError) || rethrow()
+        return nothing
+    end
+end
+
+function _affine_inequality_precision_error!(model::Virtual.Model{T}, ci, reason) where {T}
+    compilation_error!(
+        model,
+        "Constraint '$(ci)' cannot be encoded in $(T) arithmetic. $(reason)";
+        status = "Unrepresentable affine inequality",
+    )
+end
+
+function _checked_affine_inequality(model, ci, f, s, arch, context)
+    quadratic = _is_quadratic_penalty(model, ci)
+    residual = _inequality_residual(model, f, s, arch; quadratic)
+    if isnothing(residual)
+        if context isa _DirectConstraintContext && Attributes.error_infeasible_constraints(model)
+            raw_q = _parse_set_exact_rational(model, f, s)
+            if !isnothing(raw_q) && _affine_bound_is_infeasible(_pbf_bounds_rational(raw_q), s)
+                op, rhs = s isa LT ? ("<=", s.upper) : (">=", s.lower)
+                _infeasible_constraint_error!(model, _constraint_message("Infeasible", f, op, rhs))
+            end
+        end
+        reason = quadratic ?
+                 "The recovered residual or its bounds cannot be represented exactly." :
+                 "The selected penalty method cannot preserve the exact residual and classification."
+        _affine_inequality_precision_error!(model, ci, reason)
+    end
+    return residual
+end
+
+function _covers_affine_slack(slack_q, residual_q, s)
+    iszero(slack_q[nothing]) || return false
+    l, u = _pbf_bounds_rational(residual_q)
+    needed = s isa LT ? -l : u
+    step = _pbf_all_coeff_gcd(residual_q)
+    weights = Rational{BigInt}[]
+    for (term, weight) in slack_q
+        isempty(term) && continue
+        (length(term) == 1 && weight >= 0) || return false
+        push!(weights, weight)
+    end
+
+    sort!(weights)
+    _covers_slack_grid(weights, step, needed) && return true
+    # A finer grid can also cover the residual lattice. Keep the first
+    # proof because additional weights need not belong to that lattice.
+    finer_step = foldl(gcd, weights; init = step)
+    return finer_step != step && _covers_slack_grid(weights, finer_step, needed)
+end
+
+function _covers_slack_grid(weights, step, needed)
+    # The next Boolean weight extends the covered lattice interval only
+    # if it leaves no hole between the old interval and its shifted copy.
+    covered = zero(step)
+    for weight in weights
+        isinteger(weight / step) || continue
+        weight <= covered + step || break
+        covered += weight
+        covered >= needed && return true
+    end
+    return false
+end
+
+function _square_affine_inequality(model, ci, g, recovered, slack, s)
+    p = g^2
+    if !Attributes.ignore_feasible_constraints(model) && any(!isfinite, values(p))
+        _affine_inequality_precision_error!(model, ci, "The retained squared penalty is not finite.")
+    end
+    if !isnothing(recovered)
+        slack_q = _pbf_to_rational(Virtual.expansion(slack))
+        slack_penalty = Virtual.penaltyfn(slack)
+        if isnothing(slack_q) || (!isnothing(slack_penalty) && !isempty(slack_penalty)) ||
+           !_covers_affine_slack(slack_q, recovered, s)
+            _affine_inequality_precision_error!(
+                model, ci, "The selected slack encoding does not certify coverage of the recovered residual.",
+            )
+        end
+        augmented = s isa LT ? recovered + slack_q : recovered - slack_q
+        if !_pbf_matches_exact_rational(p, augmented^2)
+            _affine_inequality_precision_error!(
+                model, ci, "The recovered squared penalty was rounded.",
+            )
+        end
+    end
+    return p
+end
+
 abstract type _ConstraintFeasibilityContext end
 
 struct _DirectConstraintContext <: _ConstraintFeasibilityContext end
@@ -370,32 +676,28 @@ function constraint(
     model::Virtual.Model{T},
     ci::CI,
     f::SAF{T},
-    s::LT{T},
+    s::Union{LT{T},GT{T}},
     arch::AbstractArchitecture,
     context::_ConstraintFeasibilityContext,
 ) where {T}
-    # Scalar Affine Inequality Constraint: g(x) = a'x - b ≤ 0 
-    g = _parse(model, f, s, arch)
+    residual = _checked_affine_inequality(model, ci, f, s, arch, context)
+    return _affine_inequality_penalty(model, ci, f, s, context, residual)
+end
 
-    if Attributes.discretize(model)
-        _discretize!(g)
-    end
-
-    # Bounds & Slack Variable 
-    l, u = PBO.bounds(g)
-
-    if u <= zero(T) # Always feasible
-        if _handle_feasible_constraint(
-            model,
-            _constraint_message("Always-feasible", f, "<=", s.upper),
-        )
+function _affine_inequality_penalty(
+    model::Virtual.Model{T}, ci, f, s, context, residual,
+) where {T}
+    g = residual.g
+    l, u = residual.bounds
+    less_than = s isa LT{T}
+    op, rhs = less_than ? ("<=", s.upper) : (">=", s.lower)
+    if _affine_bound_is_redundant(residual.bounds, s)
+        if _handle_feasible_constraint(model, _constraint_message("Always-feasible", f, op, rhs))
             return nothing
         end
-    elseif l > zero(T) # Infeasible
+    elseif _affine_bound_is_infeasible(residual.bounds, s)
         _handle_infeasible_constraint(
-            model,
-            context,
-            _constraint_message("Infeasible", f, "<=", s.upper),
+            model, context, _constraint_message("Infeasible", f, op, rhs),
         )
     end
 
@@ -407,23 +709,31 @@ function constraint(
         return _augmented_lagrangian_penalty(model, ci, g, s)
     end
 
-    if _is_nonnegative(g)
-        return g
+    if less_than ? l >= zero(T) : u <= zero(T)
+        return less_than ? g : -g
     end
 
-    # Slack Variable
-    S = (zero(T), abs(l))
-    z = if Attributes.discretize(model)
-        variable_ℤ!(model, ci, S)
-    else
-        variable_ℝ!(model, ci, S)
+    S = (zero(T), less_than ? abs(l) : abs(u))
+    z = try
+        if Attributes.discretize(model)
+            variable_ℤ!(model, ci, S)
+        else
+            variable_ℝ!(model, ci, S)
+        end
+    catch err
+        if isnothing(residual.recovered) || !(err isa Union{InexactError,OverflowError,DomainError})
+            rethrow()
+        end
+        _affine_inequality_precision_error!(
+            model, ci, "The selected slack encoding cannot represent $(S). $(sprint(showerror, err))",
+        )
     end
 
-    for (ω, c) in Virtual.expansion(z)
-        g[ω] += c
+    for (term, coefficient) in Virtual.expansion(z)
+        g[term] = less_than ? g[term] + coefficient : g[term] - coefficient
     end
 
-    return g^2
+    return _square_affine_inequality(model, ci, g, residual.recovered, z, s)
 end
 
 @doc raw"""
@@ -447,10 +757,23 @@ function constraint(
     arch::AbstractArchitecture,
     context::_ConstraintFeasibilityContext,
 ) where {T}
-    return _combine_penalties(
-        constraint(model, ci, f, LT{T}(s.upper), arch, context),
-        constraint(model, ci, f, GT{T}(s.lower), arch, context),
-    )
+    lt, gt = LT{T}(s.upper), GT{T}(s.lower)
+    upper = _checked_affine_inequality(model, ci, f, lt, arch, context)
+    lower = _checked_affine_inequality(model, ci, f, gt, arch, context)
+    p_upper = _affine_inequality_penalty(model, ci, f, lt, context, upper)
+    p_lower = _affine_inequality_penalty(model, ci, f, gt, context, lower)
+    p = _combine_penalties(p_upper, p_lower)
+    if !isnothing(p_upper) && !isnothing(p_lower) &&
+       (!isnothing(upper.recovered) || !isnothing(lower.recovered))
+        upper_q, lower_q = _pbf_to_rational(p_upper), _pbf_to_rational(p_lower)
+        if isnothing(upper_q) || isnothing(lower_q) ||
+           !_pbf_matches_exact_rational(p, upper_q + lower_q)
+            _affine_inequality_precision_error!(
+                model, ci, "The combined interval penalty was rounded.",
+            )
+        end
+    end
+    return p
 end
 
 @doc raw"""
@@ -488,66 +811,6 @@ function constraint(
     arch::AbstractArchitecture,
 ) where {T}
     return constraint(model, ci, f, s, arch, _DIRECT_CONSTRAINT)
-end
-
-function constraint(
-    model::Virtual.Model{T},
-    ci::CI,
-    f::SAF{T},
-    s::GT{T},
-    arch::AbstractArchitecture,
-    context::_ConstraintFeasibilityContext,
-) where {T}
-    # Scalar Affine Inequality Constraint: g(x) = a'x - b ≥ 0 
-    g = _parse(model, f, s, arch)
-
-    if Attributes.discretize(model)
-        _discretize!(g)
-    end
-
-    # Bounds & Slack Variable 
-    l, u = PBO.bounds(g)
-
-    if l >= zero(T) # Always feasible
-        if _handle_feasible_constraint(
-            model,
-            _constraint_message("Always-feasible", f, ">=", s.lower),
-        )
-            return nothing
-        end
-    elseif u < zero(T) # Infeasible
-        _handle_infeasible_constraint(
-            model,
-            context,
-            _constraint_message("Infeasible", f, ">=", s.lower),
-        )
-    end
-
-    if _is_unbalanced_penalty(model, ci)
-        return _unbalanced_penalty(model, ci, g, s)
-    end
-
-    if _is_augmented_lagrangian(model, ci)
-        return _augmented_lagrangian_penalty(model, ci, g, s)
-    end
-
-    if _is_nonpositive(g)
-        return -g
-    end
-
-    # Slack Variable
-    S = (zero(T), abs(u))
-    z = if Attributes.discretize(model)
-        variable_ℤ!(model, ci, S)
-    else
-        variable_ℝ!(model, ci, S)
-    end
-
-    for (ω, c) in Virtual.expansion(z)
-        g[ω] -= c
-    end
-
-    return g^2
 end
 
 
