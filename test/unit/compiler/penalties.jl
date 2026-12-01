@@ -426,6 +426,103 @@ function test_compiler_penalty_heuristic_policies()
     return nothing
 end
 
+function test_compiler_penalty_heuristic_term_order()
+    affine = MOI.ScalarAffineFunction{Float64}
+    quadratic = MOI.ScalarQuadraticFunction{Float64}
+    small = 2.0^-51
+
+    for policy in (
+        Attributes.UBPositivePenalty(),
+        Attributes.VLMPenalty(),
+        Attributes.MOMCPenalty(),
+        Attributes.MOCPenalty(),
+    )
+        model = ToQUBO.Optimizer{Float64}()
+        vars = MOI.add_variables(model, 7)
+        for bit in vars
+            MOI.add_constraint(model, bit, MOI.ZeroOne())
+        end
+        x, y, z = vars
+        c = MOI.add_constraint(
+            model,
+            affine([MOI.ScalarAffineTerm(1.0, x), MOI.ScalarAffineTerm(1.0, y)], 0.0),
+            MOI.EqualTo(1.0),
+        )
+        MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+        MOI.set(model, Attributes.StableCompilation(), true)
+        MOI.set(model, Attributes.PenaltyPolicy(), policy)
+        objective = quadratic(
+            [MOI.ScalarQuadraticTerm(small, x, y), MOI.ScalarQuadraticTerm(small, x, z)],
+            [MOI.ScalarAffineTerm(4.0, x)],
+            0.0,
+        )
+        dense = quadratic(
+            [
+                MOI.ScalarQuadraticTerm(1.0, vars[i], vars[j])
+                for i in eachindex(vars) for j in (i + 1):length(vars)
+            ],
+            [MOI.ScalarAffineTerm(1.0, bit) for bit in vars],
+            0.0,
+        )
+
+        # The intermediate solve can grow the retained objective dictionary.
+        # A linear-first sum rounds each half-ULP quadratic addition to 4.0.
+        for function_value in (objective, dense, objective)
+            MOI.set(model, MOI.ObjectiveFunction{quadratic}(), function_value)
+            MOI.optimize!(model)
+            if function_value === dense
+                increase, _ = ToQUBO.Compiler._flip_values(model.f)
+                @test length(model.f) == 28
+                @test increase[x] == 7.0
+                continue
+            end
+
+            metadata = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+            inferred = only(metadata["inferred_penalties"]["constraints"])
+            @test metadata["fallback_count"] == 0
+            @test inferred["selected_policy"] == string(nameof(typeof(policy)))
+            @test MOI.get(model, Attributes.ConstraintEncodingPenalty(), c) == 5.0
+            @test inferred["penalty"] == 5.0
+        end
+    end
+
+    return nothing
+end
+
+function test_compiler_penalty_heuristic_flip_layouts()
+    # Keep the smallest positive flip at x and make both MOMC and MOC use it.
+    # The two half-ULP terms round differently if they are added together first.
+    dominant = 2.0^53
+    for id in 1:128
+        x, y, z = VI.(id .+ (0, 1, 2))
+        layouts = Dict{Float64,PBO.PBF{VI,Float64}}()
+        for capacity in (0, 16, 32, 64, 128)
+            penalty = PBO.PBF{VI,Float64}()
+            sizehint!(penalty, capacity)
+            penalty[x] = dominant
+            penalty[y] = penalty[z] = 2 * dominant
+            penalty[x, y] = penalty[x, z] = 1.0
+            raw_flip = foldl(+, (c for (term, c) in penalty if x in term); init = 0.0)
+            get!(layouts, raw_flip, penalty)
+        end
+        if haskey(layouts, dominant) && haskey(layouts, nextfloat(dominant))
+            first = layouts[dominant]
+            second = layouts[nextfloat(dominant)]
+            @test Dict(first) == Dict(second)
+            objective = PBO.PBF{VI,Float64}(x => 4 * dominant)
+            scan = ToQUBO.Compiler._objective_penalty_scan(objective)
+            for policy in (Attributes.MOMCPenalty(), Attributes.MOCPenalty())
+                @test ToQUBO.Compiler._heuristic_penalty_bound(policy, scan, first) ==
+                      (4.0, nothing)
+                @test ToQUBO.Compiler._heuristic_penalty_bound(policy, scan, second) ==
+                      (4.0, nothing)
+            end
+            return nothing
+        end
+    end
+    error("Could not construct equal penalty polynomials with different rounded flip sums")
+end
+
 function test_compiler_penalty_per_constraint_heuristics()
     # Objective one-flip bound is 3 (from 3x₁). First constraint's penalty
     # has γ = 1, the second's γ = 5 (slack bits 1 and 2 over range [0, 3]),
@@ -1797,6 +1894,8 @@ function test_compiler_penalties()
         test_compiler_applied_penalty_metadata()
         test_compiler_slack_variable_encoding_penalty_is_constraint_keyed()
         test_compiler_penalty_heuristic_policies()
+        test_compiler_penalty_heuristic_term_order()
+        test_compiler_penalty_heuristic_flip_layouts()
         test_compiler_penalty_per_constraint_heuristics()
         test_compiler_penalty_heuristic_fallbacks()
         test_compiler_penalty_heuristic_quadratic_objective()
