@@ -80,11 +80,12 @@ function _variable_penalty_test_model(; scale = nothing, offset = nothing, polic
     return model, x
 end
 
-function _fractional_gap_penalty_test_model(; policy = nothing)
+function _fractional_gap_penalty_test_model(; policy = nothing, stable = false)
     model = ToQUBO.Optimizer{Float64}()
     x = MOI.add_variable(model)
 
     !isnothing(policy) && MOI.set(model, Attributes.PenaltyPolicy(), policy)
+    stable && MOI.set(model, Attributes.StableCompilation(), true)
     MOI.set(model, Attributes.Discretize(), false)
     MOI.add_constraint(model, x, MOI.ZeroOne())
     MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
@@ -166,6 +167,134 @@ function test_compiler_fractional_penalty_gap_metadata()
     @test inferred["offset"] == 1.0
     @test inferred["selected_policy"] == "ObjectiveRangePenalty"
     @test metadata["fallback_count"] == 0
+
+    return nothing
+end
+
+function test_compiler_stable_fractional_penalty_gap()
+    @testset "Stable fractional penalty gap" begin
+        function compile_fractional_penalty(extra_count; stable = true)
+            model = ToQUBO.Optimizer{Float64}()
+            variables = MOI.add_variables(model, 131)
+            x, y, z = variables
+            for v in variables
+                MOI.add_constraint(model, v, MOI.ZeroOne())
+            end
+
+            # The added v²-v terms are identically zero on the encoded binary
+            # domain but can change the storage layout of the extracted PBF.
+            extra = variables[4:(3 + extra_count)]
+            linear = MOI.ScalarAffineTerm.([0.1, 0.3, 0.7], [x, y, z])
+            append!(linear, MOI.ScalarAffineTerm.(-1.0, extra))
+            diagonal = MOI.ScalarQuadraticTerm.(2.0, extra, extra)
+            c = MOI.add_constraint(
+                model,
+                MOI.ScalarQuadraticFunction(diagonal, linear, 0.0),
+                MOI.EqualTo(0.0),
+            )
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(
+                model,
+                MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(4.0, x)], 0.0),
+            )
+            MOI.set(model, Attributes.Discretize(), false)
+            MOI.set(model, Attributes.StableCompilation(), stable)
+            MOI.set(model, Attributes.PenaltyPolicy(), Attributes.UBPositivePenalty())
+            MOI.optimize!(model)
+            return model, c
+        end
+
+        plain, plain_c = compile_fractional_penalty(0)
+        expanded, expanded_c = compile_fractional_penalty(128)
+        @test Dict(plain.g[plain_c]) == Dict(expanded.g[expanded_c])
+        @test length(plain.g[plain_c]) == 3
+        expected_gap = PBO.relaxedgcd([0.1, 0.3, 0.7]; tol = 1e-6)
+
+        for (model, c) in ((plain, plain_c), (expanded, expanded_c))
+            metadata = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+            inferred = only(metadata["inferred_penalties"]["constraints"])
+            applied = only(metadata["applied_penalties"]["constraints"])
+            @test inferred["selected_policy"] == "UBPositivePenalty"
+            @test metadata["fallback_count"] == 0
+            @test inferred["epsilon_source"] == applied["epsilon_source"] == "pbo_mingap"
+            @test inferred["epsilon"] == applied["epsilon"] == expected_gap
+            @test inferred["penalty"] ==
+                  MOI.get(model, Attributes.ConstraintEncodingPenalty(), c) ==
+                  5.0 / expected_gap
+        end
+
+        default, default_c = compile_fractional_penalty(128; stable = false)
+        default_metadata = MOI.get(default, Attributes.PenaltyPolicyMetadata())
+        inferred = only(default_metadata["inferred_penalties"]["constraints"])
+        @test inferred["epsilon"] == PBO.mingap(default.g[default_c])
+
+        incumbent, c = _fractional_gap_penalty_test_model(;
+            policy = Attributes.ObjectiveRangePenalty((0,)),
+            stable = true,
+        )
+        metadata = MOI.get(incumbent, Attributes.PenaltyPolicyMetadata())
+        @test metadata["incumbent"]["used"] === true
+        @test metadata["sufficient_bound"]["certified"] === true
+        @test only(metadata["applied_penalties"]["constraints"])["epsilon"] == 0.5
+        @test MOI.get(incumbent, Attributes.ConstraintEncodingPenalty(), c) == 2.0
+
+        for T in (Float16, Float32, Float64, BigFloat)
+            model = ToQUBO.Optimizer{T}()
+            MOI.set(model, Attributes.StableCompilation(), true)
+            penalty = PBO.PBF{VI,T}()
+            penalty[VI(1)] = T(-1 // 4)
+            @test ToQUBO.Compiler._positive_penalty_gap(model, penalty) ==
+                  (T(-1 // 4), "pbo_mingap")
+            penalty[VI(2)] = T(1 // 2)
+            penalty[nothing] = T(1 // 8)
+            epsilon, source = ToQUBO.Compiler._positive_penalty_gap(model, penalty)
+            @test epsilon isa T && epsilon == T(1 // 8)
+            @test source == "pbo_mingap"
+
+            nonfinite = PBO.PBF{VI,T}(VI(1) => T(-Inf))
+            @test ToQUBO.Compiler._positive_penalty_gap(model, nonfinite) ==
+                  (PBO.mingap(nonfinite; tol = T(1e-6)), "pbo_mingap")
+            nonfinite[VI(2)] = T(1 // 2)
+            @test ToQUBO.Compiler._positive_penalty_gap(model, nonfinite) ==
+                  (PBO.mingap(nonfinite; tol = T(1e-6)), "pbo_mingap")
+        end
+
+        # PBO can overestimate the gap when a coefficient lies below its
+        # tolerance. That estimate must fail exact certification.
+        unsafe = ToQUBO.Optimizer{Float64}()
+        x, y = MOI.add_variables(unsafe, 2)
+        for v in (x, y)
+            MOI.add_constraint(unsafe, v, MOI.ZeroOne())
+        end
+        f = MOI.ScalarAffineFunction(
+            [MOI.ScalarAffineTerm(2.0^-26, x), MOI.ScalarAffineTerm(0.5, y)],
+            0.0,
+        )
+        c = MOI.add_constraint(unsafe, f, MOI.EqualTo(0.0))
+        MOI.set(unsafe, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+        MOI.set(
+            unsafe,
+            MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+            MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(-1.0, x)], 0.0),
+        )
+        MOI.set(unsafe, Attributes.StableCompilation(), true)
+        MOI.set(unsafe, Attributes.Discretize(), false)
+        MOI.set(unsafe, Attributes.PenaltyPolicy(), Attributes.ObjectiveRangePenalty((0, 0)))
+        for hint in (nothing, 4.0)
+            if !isnothing(hint)
+                MOI.set(unsafe, Attributes.ConstraintEncodingPenaltyHint(), c, hint)
+            end
+            MOI.optimize!(unsafe)
+            metadata = MOI.get(unsafe, Attributes.PenaltyPolicyMetadata())
+            applied = only(metadata["applied_penalties"]["constraints"])
+            @test applied["epsilon"] == 0.5
+            @test applied["source"] == (isnothing(hint) ? "inferred" : "explicit_hint")
+            @test metadata["incumbent"]["used"] === false
+            @test metadata["sufficient_bound"]["certified"] === false
+            @test occursin("exceeds certified minimum positive value", applied["reason"])
+        end
+    end
 
     return nothing
 end
@@ -424,6 +553,103 @@ function test_compiler_penalty_heuristic_policies()
     end
 
     return nothing
+end
+
+function test_compiler_penalty_heuristic_term_order()
+    affine = MOI.ScalarAffineFunction{Float64}
+    quadratic = MOI.ScalarQuadraticFunction{Float64}
+    small = 2.0^-51
+
+    for policy in (
+        Attributes.UBPositivePenalty(),
+        Attributes.VLMPenalty(),
+        Attributes.MOMCPenalty(),
+        Attributes.MOCPenalty(),
+    )
+        model = ToQUBO.Optimizer{Float64}()
+        vars = MOI.add_variables(model, 7)
+        for bit in vars
+            MOI.add_constraint(model, bit, MOI.ZeroOne())
+        end
+        x, y, z = vars
+        c = MOI.add_constraint(
+            model,
+            affine([MOI.ScalarAffineTerm(1.0, x), MOI.ScalarAffineTerm(1.0, y)], 0.0),
+            MOI.EqualTo(1.0),
+        )
+        MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+        MOI.set(model, Attributes.StableCompilation(), true)
+        MOI.set(model, Attributes.PenaltyPolicy(), policy)
+        objective = quadratic(
+            [MOI.ScalarQuadraticTerm(small, x, y), MOI.ScalarQuadraticTerm(small, x, z)],
+            [MOI.ScalarAffineTerm(4.0, x)],
+            0.0,
+        )
+        dense = quadratic(
+            [
+                MOI.ScalarQuadraticTerm(1.0, vars[i], vars[j])
+                for i in eachindex(vars) for j in (i + 1):length(vars)
+            ],
+            [MOI.ScalarAffineTerm(1.0, bit) for bit in vars],
+            0.0,
+        )
+
+        # The intermediate solve can grow the retained objective dictionary.
+        # A linear-first sum rounds each half-ULP quadratic addition to 4.0.
+        for function_value in (objective, dense, objective)
+            MOI.set(model, MOI.ObjectiveFunction{quadratic}(), function_value)
+            MOI.optimize!(model)
+            if function_value === dense
+                increase, _ = ToQUBO.Compiler._flip_values(model.f)
+                @test length(model.f) == 28
+                @test increase[x] == 7.0
+                continue
+            end
+
+            metadata = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+            inferred = only(metadata["inferred_penalties"]["constraints"])
+            @test metadata["fallback_count"] == 0
+            @test inferred["selected_policy"] == string(nameof(typeof(policy)))
+            @test MOI.get(model, Attributes.ConstraintEncodingPenalty(), c) == 5.0
+            @test inferred["penalty"] == 5.0
+        end
+    end
+
+    return nothing
+end
+
+function test_compiler_penalty_heuristic_flip_layouts()
+    # Keep the smallest positive flip at x and make both MOMC and MOC use it.
+    # The two half-ULP terms round differently if they are added together first.
+    dominant = 2.0^53
+    for id in 1:128
+        x, y, z = VI.(id .+ (0, 1, 2))
+        layouts = Dict{Float64,PBO.PBF{VI,Float64}}()
+        for capacity in (0, 16, 32, 64, 128)
+            penalty = PBO.PBF{VI,Float64}()
+            sizehint!(penalty, capacity)
+            penalty[x] = dominant
+            penalty[y] = penalty[z] = 2 * dominant
+            penalty[x, y] = penalty[x, z] = 1.0
+            raw_flip = foldl(+, (c for (term, c) in penalty if x in term); init = 0.0)
+            get!(layouts, raw_flip, penalty)
+        end
+        if haskey(layouts, dominant) && haskey(layouts, nextfloat(dominant))
+            first = layouts[dominant]
+            second = layouts[nextfloat(dominant)]
+            @test Dict(first) == Dict(second)
+            objective = PBO.PBF{VI,Float64}(x => 4 * dominant)
+            scan = ToQUBO.Compiler._objective_penalty_scan(objective)
+            for policy in (Attributes.MOMCPenalty(), Attributes.MOCPenalty())
+                @test ToQUBO.Compiler._heuristic_penalty_bound(policy, scan, first) ==
+                      (4.0, nothing)
+                @test ToQUBO.Compiler._heuristic_penalty_bound(policy, scan, second) ==
+                      (4.0, nothing)
+            end
+            return nothing
+        end
+    end
+    error("Could not construct equal penalty polynomials with different rounded flip sums")
 end
 
 function test_compiler_penalty_per_constraint_heuristics()
@@ -1047,6 +1273,33 @@ function test_compiler_incumbent_rejections_and_fallbacks()
         @test meta["objective_bounds"]["range"] == 101.0
     end
 
+    @testset "Incumbent dictionary error precedence" begin
+        malformed_key = "x" => 0.0
+        oversized_key = (big(typemax(Int)) + 1) => 0.0
+        malformed_value = VI(2) => NaN
+        conflicting_aliases = (VI(1) => 0.0, 1 => 1.0)
+        unknown_key = VI(99) => 0.0
+        for (entries, expected) in (
+            ((malformed_key, malformed_value, conflicting_aliases..., unknown_key),
+                "invalid or non-variable keys"),
+            ((oversized_key, malformed_value), "invalid or non-variable keys"),
+            ((malformed_value, conflicting_aliases..., unknown_key),
+                "invalid or non-finite numeric values"),
+            ((conflicting_aliases..., unknown_key), "duplicate variable keys"),
+            ((VI(1) => 0.0, unknown_key), "stale or unknown source variables"),
+        )
+            for order in (entries, reverse(entries))
+                incumbent = Base.ImmutableDict(Base.ImmutableDict{Any,Float64}(), order...)
+                model, _, c = _build_binary_equality_fixture(; incumbent)
+                meta = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+                @test meta["incumbent"]["status"] == "rejected"
+                @test endswith(meta["incumbent"]["reason"], expected)
+                @test meta["objective_bounds"]["source"] == "compiled_pbf_bounds"
+                @test MOI.get(model, Attributes.ConstraintEncodingPenalty(), c) == 102.0
+            end
+        end
+    end
+
     # Conflicting incumbent sources (PenaltyIncumbent vs ObjectiveRangePenalty(inc)):
     conflict_model, _, conflict_c = _build_binary_equality_fixture(;
         incumbent = (0, 1),
@@ -1472,14 +1725,19 @@ function test_compiler_incumbent_aliases_after_copy()
     source, (x, y), constraint = _build_binary_equality_fixture()
     duplicate = "Candidate assignment contains duplicate variable keys"
     invalid = "Candidate assignment contains invalid or non-finite numeric values"
+    invalid_key = "Candidate assignment contains invalid or non-variable keys"
+    oversized_key = (big(typemax(Int)) + 1) => 0.0
 
     @testset "Incumbent aliases after model copy" begin
         for (entries, reason) in (
             ((x.value => 1.0, x => 0.0), duplicate),
             ((x => 0.0, x.value => 1.0), duplicate),
             ((x => 0.0, x.value => 0//1), nothing),
+            ((x => 0.0, big(x.value) => 0), nothing),
             ((x.value => false, x => 0.0), invalid),
             ((x => 0.0, x.value => false), invalid),
+            ((oversized_key, x => NaN), invalid_key),
+            ((x => NaN, oversized_key), invalid_key),
         )
             # The immutable dictionary lets the test explicitly reverse iteration order.
             incumbent = Base.ImmutableDict(Base.ImmutableDict{Any,Any}(), entries..., y => 1.0)
@@ -1760,11 +2018,14 @@ function test_compiler_penalties()
         test_compiler_penalty_default_policy()
         test_compiler_legacy_penalty_policy()
         test_compiler_fractional_penalty_gap_metadata()
+        test_compiler_stable_fractional_penalty_gap()
         test_compiler_penalty_policy_fallback_metadata()
         test_compiler_penalty_scale_and_offset()
         test_compiler_applied_penalty_metadata()
         test_compiler_slack_variable_encoding_penalty_is_constraint_keyed()
         test_compiler_penalty_heuristic_policies()
+        test_compiler_penalty_heuristic_term_order()
+        test_compiler_penalty_heuristic_flip_layouts()
         test_compiler_penalty_per_constraint_heuristics()
         test_compiler_penalty_heuristic_fallbacks()
         test_compiler_penalty_heuristic_quadratic_objective()
