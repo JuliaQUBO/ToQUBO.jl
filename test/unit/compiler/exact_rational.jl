@@ -162,16 +162,17 @@ function test_compiler_exact_assembly_arithmetic()
     end
 end
 
-# Reference copies of the released (v0.8.1) rational implementations. The exact
-# shortcuts must reach the same decisions and reasons, or fall back to them.
-function _reference_penalty_scaling(p, coeff, kind, id, T)
+# Rational reference implementations for the IEEE exact shortcuts. The scaling
+# reference checks coefficient validity before testing scaled products.
+function _reference_penalty_scaling(p, coeff, kind, id, T::Type{<:ToQUBO.Compiler._FastIEEE})
     C = ToQUBO.Compiler
     coeff_q = C._exact_rational(coeff)
     (isnothing(coeff) || !isfinite(coeff) || isnothing(coeff_q)) &&
         return false, "Applied penalty on $(kind) $(id) is not finite in exact arithmetic"
+    any(term -> isnothing(C._exact_rational(last(term))), p) &&
+        return false, "Penalty polynomial coefficient on $(kind) $(id) is not finite"
     for (_, c) in p
         cq = C._exact_rational(c)
-        isnothing(cq) && return false, "Penalty polynomial coefficient on $(kind) $(id) is not finite"
         prod_t = T(coeff) * c
         if !isfinite(prod_t) || C._exact_rational(prod_t) != coeff_q * cq
             return false,
@@ -270,6 +271,74 @@ function test_compiler_exact_certification_fast_paths()
                 factor = rand(rng, (T(2), T(3), T(0.1), T(2)^rand(rng, -200:200), floatmax(T), reinterpret(T, rand(rng, T === Float32 ? UInt32 : UInt64))))
                 @test C._verify_penalty_scaling_exact(p, factor, "constraint", 7) ==
                       _reference_penalty_scaling(p, factor, "constraint", 7, T)
+            end
+
+            # Equal polynomials with visibly different iteration orders.
+            function mixed_scaling_layouts(invalid, finite)
+                terms = [term((i,)) for i in 1:64]
+                for (i, a) in enumerate(terms), b in terms[(i + 1):end]
+                    forward = Dict(a => invalid, b => finite)
+                    reverse = Dict(b => finite, a => invalid)
+                    first(keys(forward)) != first(keys(reverse)) && return forward, reverse
+                end
+                error("Could not produce opposite term orders")
+            end
+            forward, reverse = mixed_scaling_layouts(Inf, floatmax(Float64))
+            @test forward == reverse
+            @test first(values(forward)) != first(values(reverse))
+            for layout in (forward, reverse)
+                p = PBO.PBF{V,Float64,typeof(layout)}(layout)
+                for factor in (2.0, 2 // 1)
+                    @test C._verify_penalty_scaling_exact(p, factor, "constraint", 7) ==
+                          (false, "Penalty polynomial coefficient on constraint 7 is not finite")
+                end
+                @test C._verify_penalty_scaling_exact(p, Inf, "constraint", 7) ==
+                      (false, "Applied penalty on constraint 7 is not finite in exact arithmetic")
+            end
+
+            @testset "Fixed-width rational scaling" begin
+                valid = Dict(term((1,)) => 1 // 3)
+                p = PBO.PBF{V,Rational{Int},typeof(valid)}(valid)
+                @test C._verify_penalty_scaling_exact(p, 2 // 3, "constraint", 7) == (true, nothing)
+
+                for (finite, factor, exception) in (
+                    (typemax(Int) // 1, 2 // 1, OverflowError),
+                    (1 // 1, 2.0^100, InexactError),
+                )
+                    forward, reverse = mixed_scaling_layouts(1 // 0, finite)
+                    @test forward == reverse
+                    @test first(values(forward)) != first(values(reverse))
+                    for layout in (forward, reverse)
+                        p = PBO.PBF{V,Rational{Int},typeof(layout)}(layout)
+                        @test C._verify_penalty_scaling_exact(p, factor, "constraint", 7) ==
+                              (false, "Penalty polynomial coefficient on constraint 7 is not finite")
+                    end
+                    finite_only = filter(term -> isfinite(last(term)), forward)
+                    p = PBO.PBF{V,Rational{Int},typeof(finite_only)}(finite_only)
+                    @test_throws exception C._verify_penalty_scaling_exact(p, factor, "constraint", 7)
+                end
+
+                # The finite terms trigger different failures after narrowing the
+                # factor to a fixed-width rational.
+                unit, large = Int8(1) // Int8(1), typemax(Int8) // Int8(1)
+                forward, reverse = mixed_scaling_layouts(unit, large)
+                @test forward == reverse
+                @test first(values(forward)) != first(values(reverse))
+                factor = 2 / 3
+                expected = (
+                    false,
+                    "Scaled penalty term on constraint 7 lost precision or overflowed in floating-point arithmetic",
+                )
+                unit_data = filter(term -> last(term) == unit, forward)
+                unit_p = PBO.PBF{V,Rational{Int8},typeof(unit_data)}(unit_data)
+                @test C._verify_penalty_scaling_exact(unit_p, factor, "constraint", 7) == expected
+                large_data = filter(term -> last(term) == large, forward)
+                large_p = PBO.PBF{V,Rational{Int8},typeof(large_data)}(large_data)
+                @test_throws OverflowError C._verify_penalty_scaling_exact(large_p, factor, "constraint", 7)
+                for layout in (forward, reverse)
+                    p = PBO.PBF{V,Rational{Int8},typeof(layout)}(layout)
+                    @test C._verify_penalty_scaling_exact(p, factor, "constraint", 7) == expected
+                end
             end
         end
 

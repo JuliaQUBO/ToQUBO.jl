@@ -1144,6 +1144,33 @@ function test_compiler_incumbent_rejections_and_fallbacks()
         @test meta["objective_bounds"]["range"] == 101.0
     end
 
+    @testset "Incumbent dictionary error precedence" begin
+        malformed_key = "x" => 0.0
+        oversized_key = (big(typemax(Int)) + 1) => 0.0
+        malformed_value = VI(2) => NaN
+        conflicting_aliases = (VI(1) => 0.0, 1 => 1.0)
+        unknown_key = VI(99) => 0.0
+        for (entries, expected) in (
+            ((malformed_key, malformed_value, conflicting_aliases..., unknown_key),
+                "invalid or non-variable keys"),
+            ((oversized_key, malformed_value), "invalid or non-variable keys"),
+            ((malformed_value, conflicting_aliases..., unknown_key),
+                "invalid or non-finite numeric values"),
+            ((conflicting_aliases..., unknown_key), "duplicate variable keys"),
+            ((VI(1) => 0.0, unknown_key), "stale or unknown source variables"),
+        )
+            for order in (entries, reverse(entries))
+                incumbent = Base.ImmutableDict(Base.ImmutableDict{Any,Float64}(), order...)
+                model, _, c = _build_binary_equality_fixture(; incumbent)
+                meta = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+                @test meta["incumbent"]["status"] == "rejected"
+                @test endswith(meta["incumbent"]["reason"], expected)
+                @test meta["objective_bounds"]["source"] == "compiled_pbf_bounds"
+                @test MOI.get(model, Attributes.ConstraintEncodingPenalty(), c) == 102.0
+            end
+        end
+    end
+
     # Conflicting incumbent sources (PenaltyIncumbent vs ObjectiveRangePenalty(inc)):
     conflict_model, _, conflict_c = _build_binary_equality_fixture(;
         incumbent = (0, 1),
@@ -1569,14 +1596,19 @@ function test_compiler_incumbent_aliases_after_copy()
     source, (x, y), constraint = _build_binary_equality_fixture()
     duplicate = "Candidate assignment contains duplicate variable keys"
     invalid = "Candidate assignment contains invalid or non-finite numeric values"
+    invalid_key = "Candidate assignment contains invalid or non-variable keys"
+    oversized_key = (big(typemax(Int)) + 1) => 0.0
 
     @testset "Incumbent aliases after model copy" begin
         for (entries, reason) in (
             ((x.value => 1.0, x => 0.0), duplicate),
             ((x => 0.0, x.value => 1.0), duplicate),
             ((x => 0.0, x.value => 0//1), nothing),
+            ((x => 0.0, big(x.value) => 0), nothing),
             ((x.value => false, x => 0.0), invalid),
             ((x => 0.0, x.value => false), invalid),
+            ((oversized_key, x => NaN), invalid_key),
+            ((x => NaN, oversized_key), invalid_key),
         )
             # The immutable dictionary lets the test explicitly reverse iteration order.
             incumbent = Base.ImmutableDict(Base.ImmutableDict{Any,Any}(), entries..., y => 1.0)
