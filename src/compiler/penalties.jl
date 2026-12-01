@@ -2693,7 +2693,7 @@ function _verify_stored_coefficients_can_establish_bound(
     check_assembly_in_precheck = true
 
     for (ci, g) in _ordered_pairs(model.g)
-        ϵ, _ = _positive_penalty_gap(g)
+        ϵ, _ = _positive_penalty_gap(model, g)
         ϵ_q, reason = _certify_penalty_function_rational(model, "constraint", ci, g, ϵ, arch)
         isnothing(ϵ_q) && return false, reason
 
@@ -2726,7 +2726,7 @@ function _verify_stored_coefficients_can_establish_bound(
     end
 
     for (vi, h) in _ordered_pairs(model.h)
-        ϵ, _ = _positive_penalty_gap(h)
+        ϵ, _ = _positive_penalty_gap(model, h)
         ϵ_q, reason = _certify_penalty_function_rational(model, "variable", vi, h, ϵ, arch)
         isnothing(ϵ_q) && return false, reason
 
@@ -2759,7 +2759,7 @@ function _verify_stored_coefficients_can_establish_bound(
     end
 
     for (ci, s) in _ordered_pairs(model.s)
-        ϵ, _ = _positive_penalty_gap(s)
+        ϵ, _ = _positive_penalty_gap(model, s)
         ϵ_q, reason =
             _certify_penalty_function_rational(model, "slack_variable", ci, s, ϵ, arch)
         isnothing(ϵ_q) && return false, reason
@@ -3277,12 +3277,25 @@ function _is_integer_valued(p::PBO.PBF)
     return true
 end
 
-function _positive_penalty_gap(p::PBO.PBF{VI,T}) where {T}
+function _positive_penalty_gap(model::Virtual.Model, p::PBO.PBF{VI,T}) where {T}
     if _is_integer_valued(p)
         return one(T), "integer_valued_penalty"
-    else
-        return PBO.mingap(p), "pbo_mingap"
     end
+
+    if Attributes.stable_compilation(model) && T <: AbstractFloat
+        tol = T(1e-6)
+        if all(isfinite, values(p))
+            # PBO's relaxed GCD is order-dependent. Include the constant term
+            # and fix both the coefficient order and the reduction grouping.
+            coefficients = sort!(collect(values(p)))
+            gap = foldl((x, y) -> PBO.relaxedgcd(x, y; tol), coefficients)
+            return gap, "pbo_mingap"
+        end
+
+        return PBO.mingap(p; tol), "pbo_mingap"
+    end
+
+    return PBO.mingap(p), "pbo_mingap"
 end
 
 function _inferred_penalty_factor(
@@ -3399,7 +3412,7 @@ function _infer_and_record_penalty_factor(
     kind::String,
     id::Integer,
 )
-    ϵ, gap_source = _positive_penalty_gap(p)
+    ϵ, gap_source = _positive_penalty_gap(model, p)
     fallback_count = length(context["fallbacks"])
     ρ = _inferred_penalty_factor(
         model,
@@ -3440,7 +3453,7 @@ function _evaluate_applied_penalty_sufficiency(
     id = ref.value
     policy = Attributes.penalty_policy(model)
     objective_bounds = context["objective_bounds"]
-    ϵ, gap_source = _positive_penalty_gap(p)
+    ϵ, gap_source = _positive_penalty_gap(model, p)
     ϵ_json = isfinite(ϵ) ? ϵ : nothing
     coeff_json = (!isnothing(applied_coeff) && isfinite(applied_coeff)) ? applied_coeff : nothing
     scale_json = (!isnothing(scale) && isfinite(scale)) ? scale : nothing
