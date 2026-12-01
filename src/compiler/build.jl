@@ -91,7 +91,6 @@ end
 function output!(model::Virtual.Model{T}, ::AbstractArchitecture) where {T}
     Q = SQT{T}[]
     a = SAT{T}[]
-    # Capacity only; terms are pushed in the same order as before.
     sizehint!(Q, length(model.H))
 
     b, ok = _output_terms!(Q, a, model.H)
@@ -112,8 +111,20 @@ function output!(model::Virtual.Model{T}, ::AbstractArchitecture) where {T}
         )
     end
 
+    if Attributes.stable_compilation(model)
+        # The Hamiltonian has one term per monomial, so a stable sort is
+        # unnecessary here. Sort the emitted vectors without a term-sized buffer.
+        _sort_target_terms!(a, Q, Base.Sort.QuickSort)
+    end
+
     MOI.set(model.target_model, MOI.ObjectiveFunction{SQF{T}}(), SQF{T}(Q, a, b))
 
+    return nothing
+end
+
+function _sort_target_terms!(a, Q, alg)
+    sort!(a; by = term -> term.variable.value, alg)
+    sort!(Q; by = term -> minmax(term.variable_1.value, term.variable_2.value), alg)
     return nothing
 end
 
