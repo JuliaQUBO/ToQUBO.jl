@@ -2013,10 +2013,195 @@ function test_compiler_incumbent_revalidation_after_model_edits()
     return nothing
 end
 
+function test_compiler_stable_legacy_maxgap()
+    @testset "Stable LegacyPenalty objective maxgap" begin
+        function run_policy(policy, coeffs, warm; stable::Bool)
+            model = ToQUBO.Optimizer{Float64}()
+            vars = MOI.add_variables(model, 5)
+            foreach(v -> MOI.add_constraint(model, v, MOI.ZeroOne()), vars)
+            x, y, z = vars[1:3]
+            ci = MOI.add_constraint(
+                model,
+                MOI.ScalarAffineFunction(
+                    [MOI.ScalarAffineTerm(1.0, x), MOI.ScalarAffineTerm(1.0, y)],
+                    0.0,
+                ),
+                MOI.EqualTo(1.0),
+            )
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(model, Attributes.StableCompilation(), stable)
+            MOI.set(model, Attributes.PenaltyPolicy(), policy)
+            if warm
+                dense = MOI.ScalarQuadraticFunction(
+                    [
+                        MOI.ScalarQuadraticTerm(1.0, vars[i], vars[j]) for
+                        i = 1:4 for j = (i + 1):5
+                    ],
+                    [MOI.ScalarAffineTerm(1.0, v) for v in vars],
+                    0.0,
+                )
+                MOI.set(model, MOI.ObjectiveFunction{typeof(dense)}(), dense)
+                MOI.optimize!(model)
+            end
+            obj = MOI.ScalarAffineFunction(
+                [
+                    MOI.ScalarAffineTerm(coeffs[1], x),
+                    MOI.ScalarAffineTerm(coeffs[2], y),
+                    MOI.ScalarAffineTerm(coeffs[3], z),
+                ],
+                0.0,
+            )
+            MOI.set(model, MOI.ObjectiveFunction{typeof(obj)}(), obj)
+            MOI.optimize!(model)
+            meta = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+            inferred = only(meta["inferred_penalties"]["constraints"])
+            return (;
+                penalty = MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci),
+                displayed = inferred["penalty"],
+                selected = inferred["selected_policy"],
+            )
+        end
+
+        # Exact maxgap of 2^53 * x + y + z is 2^53 + 2; with default offset 1.0,
+        # (2^53 + 2) + 1.0 rounds to 2^53 + 4 (round-to-even) regardless of layout or permutation.
+        expected_penalty = (2.0^53 + 2.0) + 1.0
+        for coeffs in ((2.0^53, 1.0, 1.0), (1.0, 2.0^53, 1.0), (1.0, 1.0, 2.0^53))
+            fresh = run_policy(Attributes.LegacyPenalty(), coeffs, false; stable = true)
+            reused = run_policy(Attributes.LegacyPenalty(), coeffs, true; stable = true)
+            @test fresh.penalty == fresh.displayed == expected_penalty
+            @test reused.penalty == reused.displayed == expected_penalty
+        end
+
+        # Fallback from a heuristic policy to LegacyPenalty also uses stable maxgap.
+        fb_fresh = run_policy(
+            Attributes.UBPositivePenalty(),
+            (-2.0^53, 1.0, 1.0),
+            false;
+            stable = true,
+        )
+        fb_reused = run_policy(
+            Attributes.UBPositivePenalty(),
+            (-2.0^53, 1.0, 1.0),
+            true;
+            stable = true,
+        )
+        @test fb_fresh.selected == "LegacyPenalty"
+        @test fb_reused.selected == "LegacyPenalty"
+        @test fb_fresh.penalty == fb_reused.penalty == expected_penalty
+
+        # Direct unit checks for _stable_maxgap across float types and edge cases.
+        w, x, y, z = VI(1), VI(2), VI(3), VI(4)
+        for T in (Float16, Float32, Float64)
+            big = ldexp(one(T), precision(T))
+            expected = big + T(2)
+            for perm in ((big, one(T), one(T)), (one(T), big, one(T)), (one(T), one(T), big))
+                f_pos = PBO.PBF{VI,T}(T(10), x => perm[1], y => perm[2], z => perm[3])
+                f_neg = PBO.PBF{VI,T}(T(-10), x => -perm[1], y => perm[2], z => -perm[3])
+                @test ToQUBO.Compiler._stable_maxgap(f_pos) === expected
+                @test ToQUBO.Compiler._stable_maxgap(f_neg) === expected
+            end
+
+            # Exact-mode tie-to-even: 2^p + 1 + 1 + 1 = 2^p + 3 rounds to 2^p + 4,
+            # whereas naive big-first summation stalls at 2^p.
+            @test (((big + one(T)) + one(T)) + one(T)) === big
+            for perm in (
+                (big, one(T), one(T), one(T)),
+                (one(T), one(T), one(T), big),
+            )
+                f_tie = PBO.PBF{VI,T}(w => perm[1], x => perm[2], y => perm[3], z => perm[4])
+                @test ToQUBO.Compiler._stable_maxgap(f_tie) === big + T(4)
+            end
+
+            # Exact-mode MSB carry-out from (2^p - 1) + 0.25 + 0.25 -> 2^p.
+            f_carry = PBO.PBF{VI,T}(x => prevfloat(big), y => T(0.25), z => T(0.25))
+            @test ToQUBO.Compiler._stable_maxgap(f_carry) === big
+
+            # Subnormals: fast path and exact-mode transition.
+            sub = nextfloat(zero(T))
+            f_sub = PBO.PBF{VI,T}(x => sub, y => sub)
+            @test ToQUBO.Compiler._stable_maxgap(f_sub) === T(2) * sub
+            f_sub_exact = PBO.PBF{VI,T}(x => one(T), y => sub, z => sub)
+            @test ToQUBO.Compiler._stable_maxgap(f_sub_exact) === one(T)
+            f_sub_min = PBO.PBF{VI,T}(x => prevfloat(floatmin(T)), y => one(T))
+            @test ToQUBO.Compiler._stable_maxgap(f_sub_min) === one(T)
+
+            # Near-overflow and exact overflow threshold.
+            fm = floatmax(T)
+            half_ulp = ldexp(eps(fm), -1)
+            quarter_ulp = ldexp(eps(fm), -2)
+            @test ToQUBO.Compiler._stable_maxgap(PBO.PBF{VI,T}(x => fm, y => one(T))) === fm
+            @test ToQUBO.Compiler._stable_maxgap(
+                PBO.PBF{VI,T}(x => fm, y => prevfloat(half_ulp)),
+            ) === fm
+            @test ToQUBO.Compiler._stable_maxgap(
+                PBO.PBF{VI,T}(x => fm, y => quarter_ulp, z => quarter_ulp),
+            ) === T(Inf)
+            @test ToQUBO.Compiler._stable_maxgap(PBO.PBF{VI,T}(x => fm, y => fm)) === T(Inf)
+
+            # Nonfinite propagation
+            f_inf = PBO.PBF{VI,T}(x => one(T), y => T(-Inf))
+            @test ToQUBO.Compiler._stable_maxgap(f_inf) === T(Inf)
+            f_nan = PBO.PBF{VI,T}(x => fm, y => fm, z => T(NaN))
+            @test isnan(ToQUBO.Compiler._stable_maxgap(f_nan))
+
+            # Empty and constant-only objectives
+            @test ToQUBO.Compiler._stable_maxgap(PBO.PBF{VI,T}()) === zero(T)
+            @test ToQUBO.Compiler._stable_maxgap(PBO.PBF{VI,T}(T(5))) === zero(T)
+
+            # Permutation invariance against high-precision single-rounded reference
+            mixed = T[big, -T(0.75), T(0.75), -T(0.5), T(1.5), sub]
+            ref = T(setprecision(BigFloat, 4096) do
+                sum(BigFloat.(abs.(mixed)))
+            end)
+            vars_6 = VI.(1:length(mixed))
+            for shift in 0:(length(mixed) - 1)
+                rotated = circshift(mixed, shift)
+                f_rot = PBO.PBF{VI,T}(vars_6[i] => rotated[i] for i in eachindex(mixed))
+                @test ToQUBO.Compiler._stable_maxgap(f_rot) === ref
+            end
+        end
+
+        # BigFloat falls back to deterministic PBO.varlt traversal independent of Dict layout.
+        let
+            big_bf = ldexp(BigFloat(1), precision(BigFloat))
+            bf_plain = PBO.PBF{VI,BigFloat}(x => big_bf, y => BigFloat(1), z => BigFloat(1))
+            bf_perturbed = PBO.PBF{VI,BigFloat}()
+            for k in 10:140
+                bf_perturbed[VI(k)] = BigFloat(1)
+            end
+            for k in 10:140
+                bf_perturbed[VI(k)] = BigFloat(0)
+            end
+            bf_perturbed[z] = BigFloat(1)
+            bf_perturbed[x] = big_bf
+            bf_perturbed[y] = BigFloat(1)
+            @test ToQUBO.Compiler._stable_maxgap(bf_plain) ==
+                  ToQUBO.Compiler._stable_maxgap(bf_perturbed) ==
+                  big_bf
+
+            # Placing the small terms before the large term in PBO.varlt order changes the sum.
+            bf_small_first =
+                PBO.PBF{VI,BigFloat}(x => BigFloat(1), y => BigFloat(1), z => big_bf)
+            @test ToQUBO.Compiler._stable_maxgap(bf_small_first) == big_bf + BigFloat(2)
+        end
+
+        # Default (stable = false) delegates directly to PBO.maxgap.
+        let
+            model = ToQUBO.Virtual.Model{Float64}()
+            MOI.set(model, Attributes.StableCompilation(), false)
+            model.f = PBO.PBF{VI,Float64}(x => 2.0^53, y => 1.0, z => 1.0)
+            @test ToQUBO.Compiler._objective_maxgap(model) === PBO.maxgap(model.f)
+        end
+    end
+
+    return nothing
+end
+
 function test_compiler_penalties()
     @testset "Penalty inference" begin
         test_compiler_penalty_default_policy()
         test_compiler_legacy_penalty_policy()
+        test_compiler_stable_legacy_maxgap()
         test_compiler_fractional_penalty_gap_metadata()
         test_compiler_stable_fractional_penalty_gap()
         test_compiler_penalty_policy_fallback_metadata()

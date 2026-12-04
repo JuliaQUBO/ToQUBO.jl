@@ -16,6 +16,7 @@ function test_compiler()
     @testset "□ Compiler" verbose = true begin
         test_compiler_constraints()
         test_compiler_integer_discretization()
+        test_compiler_stable_fractional_discretization()
         test_compiler_copy()
         test_compiler_quadratization()
         test_compiler_error()

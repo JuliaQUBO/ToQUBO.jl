@@ -159,6 +159,13 @@ fractional gap from finite floating-point coefficients in sorted numerical
 order, including the constant coefficient. The PBO relaxed GCD uses its
 usual tolerance of `1e-6` and provides an estimate. The exact certification checks
 still determine whether the estimated gap supports a sufficient bound.
+Under `StableCompilation()`, the objective gap estimate `δ` (the sum of
+`abs(c)` over nonconstant objective terms, used by `LegacyPenalty` and
+fallbacks to it and recorded as `legacy_objective_gap` in
+`PenaltyPolicyMetadata`) is computed independently of dictionary traversal order,
+using exact single-rounded summation for finite `Float16`, `Float32`, and
+`Float64` terms and deterministic `PBO.varlt` order for other floating-point
+types.
 
 The precedence is:
 
@@ -718,3 +725,11 @@ ToQUBO.Attributes.ConstraintEncodingPenalty
 ```@docs
 ToQUBO.Attributes.Discretize
 ```
+
+Integral constraint residuals are normalized by their exact positive
+arbitrary-precision integer GCD regardless of dictionary order. Fractional
+residuals use PBO's approximate relaxed GCD (`tol = 1e-6`); when
+[`ToQUBO.Attributes.StableCompilation`](@ref) is enabled, finite floating-point
+coefficients are sorted numerically before that reduction so fractional
+residuals with identical coefficients discretize identically across dictionary
+layouts and Julia versions.
