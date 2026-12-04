@@ -309,7 +309,12 @@ function test_compiler_quadratic_inequality_bound_rounding()
                 @test err isa ToQUBO.Compiler.CompilationError
                 @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
                 @test occursin("Quadratic inequality redundancy", MOI.get(model, MOI.RawStatusString()))
-                @test occursin("$(ci.value)", sprint(showerror, err))
+                msg = sprint(showerror, err)
+                @test occursin("quadratic inequality $(ci.value) in exact", msg)
+                @test occursin(
+                    σ > 0 ? "conservative exact upper bound" : "conservative exact lower bound",
+                    msg,
+                )
             else
                 MOI.optimize!(model)
                 if ignore_feasible
@@ -371,6 +376,10 @@ function test_compiler_quadratic_inequality_bound_rounding()
                 if iszero(margin)
                     @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(bridged)
                     @test MOI.get(bridged, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+                    @test occursin(
+                        "Quadratic inequality redundancy",
+                        MOI.get(bridged, MOI.RawStatusString()),
+                    )
                 else
                     MOI.optimize!(bridged)
                     @test MOI.get(bridged, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]["certified"] === true
@@ -468,6 +477,36 @@ function test_compiler_quadratic_inequality_bound_rounding()
                 ToQUBO.Compiler._IndicatorConstraintContext(),
             ),
         )
+    end
+
+    # Non-finite source coefficients with a finite bound exercise the exact-rational
+    # conversion failure diagnostic rather than silently omitting the row.
+    @testset "Unconvertible exact rational source diagnostic" begin
+        model = ToQUBO.Optimizer{Float64}()
+        (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
+        f = MOI.ScalarQuadraticFunction(
+            [MOI.ScalarQuadraticTerm(-Inf, x, y)],
+            MOI.ScalarAffineTerm{Float64}[],
+            0.0,
+        )
+        ci = MOI.add_constraint(model, f, MOI.LessThan(1.0))
+        obj = MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(-1.0, x)], 0.0)
+        MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+        MOI.set(model, MOI.ObjectiveFunction{typeof(obj)}(), obj)
+        MOI.set(model, Attributes.Discretize(), false)
+        MOI.set(model, Attributes.Warnings(), false)
+        err = try
+            MOI.optimize!(model)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ToQUBO.Compiler.CompilationError
+        @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+        @test occursin("Quadratic inequality redundancy", MOI.get(model, MOI.RawStatusString()))
+        msg = sprint(showerror, err)
+        @test occursin("quadratic inequality $(ci.value) in exact", msg)
+        @test occursin("could not be converted to exact rationals", msg)
     end
 
     return nothing

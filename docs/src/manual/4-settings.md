@@ -42,7 +42,10 @@ its exact representation cannot resolve a changed classification, ToQUBO
 reports a compilation error.
 
 For direct scalar quadratic inequalities with finite bounds (including
-`MOI.Interval` bounds), the default architecture verifies apparent redundancy
+`MOI.Interval` rows lowered to `LessThan`/`GreaterThan`, such as via
+`MOI.Bridges.Constraint.SplitInterval` or direct compiler calls; interval rows
+bridged through `ScalarSlackBridge` are compiled as equalities and are not
+covered), the default architecture verifies apparent redundancy
 from the source coefficients using conservative termwise exact bounds over the
 encoded domain. This check applies regardless of
 [`ToQUBO.Attributes.IgnoreFeasibleConstraints`](@ref) so a rounded residual
