@@ -1147,12 +1147,26 @@ function _verify_native_quadratic_redundancy!(
 
         # The rounded residual can hide a violation during parsing,
         # discretization or summation. Prove redundancy from the source.
-        verified, _ = _verify_omitted_constraint_satisfied_rational(model, ci, f, s)
-        if !verified
+        r_q = _parse_set_exact_rational(model, f, s)
+        if isnothing(r_q)
             compilation_error!(
                 model,
                 "Cannot verify redundancy of quadratic inequality $(ci.value) in exact " *
-                "arithmetic. The rounded bound may hide a source violation";
+                "arithmetic because the source expression or encoded variable expansions " *
+                "could not be converted to exact rationals";
+                status = "Quadratic inequality redundancy could not be verified in exact arithmetic",
+            )
+        end
+
+        l_q, u_q = _pbf_bounds_rational(r_q)
+        verified = s isa LT{T} ? (u_q <= 0) : (l_q >= 0)
+        if !verified
+            bound_desc = s isa LT{T} ? "upper bound $(u_q) > 0" : "lower bound $(l_q) < 0"
+            compilation_error!(
+                model,
+                "Cannot verify redundancy of quadratic inequality $(ci.value) in exact " *
+                "arithmetic (conservative exact $(bound_desc)); the rounded bound may " *
+                "hide a source violation";
                 status = "Quadratic inequality redundancy could not be verified in exact arithmetic",
             )
         end

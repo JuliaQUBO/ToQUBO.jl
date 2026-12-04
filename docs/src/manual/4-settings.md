@@ -41,11 +41,16 @@ error. Nonquadratic methods retain the original residual magnitude. When
 its exact representation cannot resolve a changed classification, ToQUBO
 reports a compilation error.
 
-For direct scalar quadratic inequalities with finite bounds, the default
-architecture verifies apparent redundancy from the source coefficients in
-exact arithmetic. If that check cannot establish redundancy over the encoded
-domain, compilation raises `ToQUBO.Compiler.CompilationError` with status
-`MOI.OTHER_ERROR`.
+For direct scalar quadratic inequalities with finite bounds (including
+`MOI.Interval` bounds), the default architecture verifies apparent redundancy
+from the source coefficients using conservative termwise exact bounds over the
+encoded domain. This check applies regardless of
+[`ToQUBO.Attributes.IgnoreFeasibleConstraints`](@ref) so a rounded residual
+neither drops a violating row nor retains a corrupted penalty. If the
+conservative exact check cannot establish redundancy (including for correlated
+redundant rows whose termwise bound is inconclusive, or expressions without an
+exact rational conversion), compilation raises
+`ToQUBO.Compiler.CompilationError` with status `MOI.OTHER_ERROR`.
 
 ## Solve-Result Feasibility
 
