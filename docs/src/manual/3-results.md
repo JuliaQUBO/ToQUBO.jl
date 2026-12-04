@@ -357,11 +357,12 @@ To preserve the `0.8.x` metadata schema, `function_type` and `set_type` fields
 are formatted with Julia's `string` display of the MOI function and set types,
 which can vary with the module bindings imported into `Main` and with the Julia
 version's type-printing rules. Likewise, `reformulation_metadata` returns Julia
-`Dict{String,Any}` maps, so sorting object keys during serialization is
-necessary (though not alone sufficient alongside type display strings and
-serializer float formatting) for byte-identical JSON files across Julia
-versions; see [Environment-Independence Guarantee and Limitations](@ref) for
-full compiler determinism boundaries.
+`Dict{String,Any}` maps, so serializing object keys in a deterministic
+(e.g. sorted) order is necessary but not sufficient for byte-identical JSON
+across Julia versions; the type display strings and the serializer's float
+formatting must also match. See
+[Environment-Independence Guarantee and Limitations](@ref) for full compiler
+determinism boundaries.
 
 Full reformulation metadata is intentionally generated on request. Dense models
 can create one metadata record per source-to-target expansion term and per
