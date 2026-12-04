@@ -41,19 +41,37 @@ error. Nonquadratic methods retain the original residual magnitude. When
 its exact representation cannot resolve a changed classification, ToQUBO
 reports a compilation error.
 
-For direct scalar quadratic inequalities with finite bounds (including
-`MOI.Interval` rows lowered to `LessThan`/`GreaterThan`, such as via
-`MOI.Bridges.Constraint.SplitInterval` or direct compiler calls; interval rows
-bridged through `ScalarSlackBridge` are compiled as equalities and are not
-covered), the default architecture verifies apparent redundancy
-from the source coefficients using conservative termwise exact bounds over the
-encoded domain. This check applies regardless of
-[`ToQUBO.Attributes.IgnoreFeasibleConstraints`](@ref) so a rounded residual
-neither drops a violating row nor retains a corrupted penalty. If the
-conservative exact check cannot establish redundancy (including for correlated
-redundant rows whose termwise bound is inconclusive, or expressions without an
-exact rational conversion), compilation raises
-`ToQUBO.Compiler.CompilationError` with status `MOI.OTHER_ERROR`.
+For native scalar equalities (`ScalarAffineFunction`, `ScalarQuadraticFunction`,
+`ScalarNonlinearFunction` in `EqualTo`) and non-affine scalar inequalities
+(`ScalarQuadraticFunction` and `ScalarNonlinearFunction` in `LessThan`,
+`GreaterThan`, or `MOI.Interval` lowered to `LessThan`/`GreaterThan`, as well
+as indicator inner constraints) with finite set endpoints, the default
+architecture verifies apparent redundancy and infeasibility from the source
+coefficients using conservative termwise exact bounds over the encoded domain.
+If exact verification fails—including when conservative termwise bounds are
+inconclusive or an expression lacks an exact rational conversion—compilation
+raises `ToQUBO.Compiler.CompilationError` with status `MOI.OTHER_ERROR` rather
+than omitting a violating constraint or misreporting `MOI.INFEASIBLE`.
+
+For sign-definite linear-penalty shortcuts under `QuadraticPenalty`, the default
+architecture also checks that the emitted residual itself is exactly
+sign-definite (exact dyadic bounds for `Float16`, `Float32`, and `Float64`;
+exact rational bounds for other types). If the emitted residual is not
+provably sign-definite—for example, on decimal ties such as `0.7 == 0.4x + 0.3y`
+or cancelled residuals such as `2^54 - 2^54 y - x y <= 0`—compilation declines
+the linear shortcut and falls back to the ordinary squared-penalty (or
+exact-sized slack plus squared-penalty) path rather than raising a compilation
+error or emitting a negative linear penalty. Under
+[`ToQUBO.Attributes.StableCompilation`](@ref), residual bounds for these
+constraints are computed independently of dictionary traversal order (exact
+single-rounded bounds for `Float16`, `Float32`, and `Float64`; deterministic
+`PBO.varlt` order for other floating-point types), which can change slack
+ranges and branch selection relative to default `PBO.bounds` on ill-conditioned
+residuals. Floating-point rounding inside squared penalties (`g^2`) and
+non-quadratic methods (`UnbalancedPenalty`, `AugmentedLagrangianPenalty`,
+`LinearPenalty`), as well as parse-time cancellation on retained penalties,
+continues to be audited by exact penalty certification in
+[`ToQUBO.Attributes.PenaltyPolicyMetadata`](@ref).
 
 ## Solve-Result Feasibility
 
