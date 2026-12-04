@@ -10,8 +10,73 @@ endpoint index. The order applies to the compiled target returned by
 `TargetModel()` and sent to the child optimizer. Coefficients and endpoint
 orientation are preserved. The already-QUBO shortcut keeps the input order
 within each set of repeated keys, including reversed endpoints of the same
-pair. The ordering guarantee applies to the emitted records. Floating-point
-reformulation and evaluation can still depend on their arithmetic order.
+pair.
+
+### Environment-Independence Guarantee and Limitations
+
+ToQUBO separates guarantees that hold unconditionally from additional
+stabilizations enabled by [`ToQUBO.Attributes.StableCompilation`](@ref), and
+explicitly scopes the remaining floating-point and metadata boundaries across
+Julia versions, precompile caches, and dictionary layouts.
+
+**Guaranteed in default mode (`StableCompilation() == false`):**
+
+- Constraint and variable maps (`model.g`, `model.h`, `model.s`, and inferred
+  penalty records) are traversed in deterministic order keyed by index value
+  and canonical module-qualified type names during Hamiltonian assembly,
+  penalty certification, and penalty-policy metadata recording.
+- Integral constraint residuals are normalized by their exact positive
+  arbitrary-precision integer GCD independently of dictionary order.
+- Finite affine inequalities use exact rational verification and covering
+  recovery on disputed bounds; native scalar equalities and non-affine
+  inequalities (including lowered `MOI.Interval` and indicator inner
+  constraints) verify apparent redundancy and infeasibility in exact
+  arithmetic and decline unverified sign-definite linear shortcuts.
+- SOS1 one-hot/domain-wall zero-term selection, heuristic penalty scans,
+  conflicting-incumbent alias checks, and `reformulation_metadata` term
+  records use deterministic ordering independent of `Dict` hash slots.
+
+**Additional guarantees when `StableCompilation() == true`:**
+
+- Enables [`ToQUBO.Attributes.StableQuadratization`](@ref) so higher-order
+  quadratization auxiliary variables and terms are generated in deterministic
+  order.
+- Emits target objective affine and quadratic terms in canonical variable
+  index order.
+- Sorts finite floating-point coefficients numerically before fractional
+  relaxed-GCD constraint discretization (`_discretize!`) and fractional
+  penalty-gap estimation (`_positive_penalty_gap`).
+- Computes the `LegacyPenalty` objective gap estimate (`legacy_objective_gap`
+  in [`ToQUBO.Attributes.PenaltyPolicyMetadata`](@ref)) and native constraint
+  residual bounds independently of dictionary traversal order—using exact
+  single-rounded IEEE-754 summation for `Float16`, `Float32`, and `Float64`,
+  and deterministic `PBO.varlt` order for other `AbstractFloat` types.
+
+**Stated limitations (not guaranteed by `StableCompilation()`):**
+
+- *Pseudo-Boolean polynomial multiplication and parse accumulation:*
+  Polynomial products and squaring inside `PseudoBooleanOptimization.jl`
+  (`g^2`, indicator `yi * h`, SOS1 `w * ξ^2`) and floating-point accumulation
+  of repeated terms during parsing still add floating-point terms in `PBO.PBF`
+  dictionary iteration order. On ill-conditioned residuals where terms cancel
+  near machine precision, rounded squared penalties can differ across Julia
+  versions or dictionary layouts; exact penalty certification in
+  [`ToQUBO.Attributes.PenaltyPolicyMetadata`](@ref) audits these penalties and
+  marks rounded squares uncertified (`sufficient_bound["certified"] == false`).
+- *Reformulation metadata type strings (`function_type`, `set_type`):*
+  [`ToQUBO.reformulation_metadata`](@ref) formats `function_type` and
+  `set_type` with Julia's `string(F)` / `string(S)` to preserve the `0.8.x`
+  metadata schema. Those display strings can depend on which module bindings
+  are imported into `Main` in the active session (internal compiler traversal
+  uses canonical module-qualified type names).
+- *JSON object-key ordering:* `reformulation_metadata` returns standard Julia
+  `Dict{String,Any}` objects; deterministic JSON key ordering on disk is the
+  responsibility of the caller's JSON serializer (for example, sorted-key
+  serialization).
+- *Upstream MOI canonicalization and child optimizers:* Floating-point
+  canonicalization performed by MOI/JuMP before a constraint reaches ToQUBO
+  and stochastic/heuristic child QUBO samplers lie outside
+  `StableCompilation()`.
 
 ## Compiler Messages
 
