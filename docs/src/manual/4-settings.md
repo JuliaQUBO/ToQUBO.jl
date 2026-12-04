@@ -12,7 +12,7 @@ orientation are preserved. The already-QUBO shortcut keeps the input order
 within each set of repeated keys, including reversed endpoints of the same
 pair.
 
-### Environment-Independence Guarantee and Limitations
+## Environment-Independence Guarantee and Limitations
 
 Hash-table slot order and type/identity hashes can change across Julia
 versions, precompile caches, and dictionary layouts. ToQUBO separates
@@ -35,21 +35,21 @@ boundaries.
   recording.
 - Integral constraint residuals are normalized by their exact positive
   arbitrary-precision integer GCD independently of dictionary order.
-- Finite affine inequalities use exact rational verification and coefficient
-  capping in an equivalent Boolean covering inequality when rounded bounds are
-  in dispute; native scalar equalities and non-affine inequalities (including
-  lowered `MOI.Interval` and indicator inner constraints) verify apparent
-  redundancy and infeasibility in exact arithmetic and fall back from
-  sign-definite linear-penalty shortcuts whenever the emitted residual is not
-  provably sign-definite.
+- With the default architecture, finite affine inequalities use exact rational
+  verification and coefficient capping in an equivalent Boolean covering
+  inequality when rounded bounds are in dispute; native scalar equalities and
+  non-affine inequalities (including lowered `MOI.Interval` and indicator inner
+  constraints) verify apparent redundancy and infeasibility in exact arithmetic
+  and fall back from sign-definite linear-penalty shortcuts whenever the emitted
+  residual is not provably sign-definite.
 - SOS1 one-hot/domain-wall zero-term selection, heuristic penalty scans,
   conflicting-incumbent alias checks, and `reformulation_metadata` term
   records use deterministic ordering independent of `Dict` hash slots.
 
 In default mode (`StableCompilation() == false`), the floating-point reductions
 and output orderings listed below can depend on dictionary iteration order
-unless the corresponding attribute (such as
-[`ToQUBO.Attributes.StableQuadratization`](@ref)) is enabled separately.
+unless a separate opt-in attribute (such as
+[`ToQUBO.Attributes.StableQuadratization`](@ref)) is enabled.
 
 **Additional guarantees when `StableCompilation() == true`:**
 

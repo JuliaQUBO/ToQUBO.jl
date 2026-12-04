@@ -1926,7 +1926,7 @@ environment-independence guarantee and stated limitations (including
 floating-point polynomial multiplication/squaring inside
 `PseudoBooleanOptimization.jl`, session- and Julia-version-dependent
 `function_type`/`set_type` display strings in `reformulation_metadata`,
-`BigFloat` session precision/rounding, and JSON serializer key ordering).
+`BigFloat` session precision/rounding, and JSON serialization).
 """
 struct StableCompilation <: CompilerAttribute end
 
