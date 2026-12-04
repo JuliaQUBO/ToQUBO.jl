@@ -1781,7 +1781,7 @@ function _certify_constraint_penalty_rational(
             "Constraint $(id) residual was rounded in floating-point arithmetic or discretization and does not preserve the exact constraint zero set"
         end
 
-        if f isa Union{SQF{T},SNF} && !_is_nonnegative(g_disc) &&
+        if f isa Union{SQF{T},SNF} && !_is_nonnegative(model, g_disc) &&
            !isnothing(_boolean_logic_gadget_penalty(model, f, g_disc))
             vars = sort!(
                 collect(union(PBO.variables(p_exact()), PBO.variables(r_raw_q)));
@@ -1810,7 +1810,7 @@ function _certify_constraint_penalty_rational(
             isnothing(min_pos_q) &&
                 return nothing, "Constraint $(id) gadget penalty has no positive violation gap"
             return min_pos_q, nothing
-        elseif _is_nonnegative(g_disc)
+        elseif _is_nonnegative(model, g_disc)
             if p_exact() != r_disc_q
                 return nothing,
                 "Constraint $(id) penalty polynomial was rounded in floating-point arithmetic"

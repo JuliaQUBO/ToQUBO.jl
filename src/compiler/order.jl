@@ -153,7 +153,7 @@ function _combine_bound_dyadic(
         return _finish_exact_dyadic(T, exact)
     end
 
-    delta = sign > 0 ? mag_val : -mag_val
+    delta = iszero(mag_val) ? zero(T) : (sign > 0 ? mag_val : -mag_val)
     total = c0 + delta
     if isfinite(total) &&
        (abs(c0) >= abs(delta) ? (total - c0 == delta) : (total - delta == c0))
