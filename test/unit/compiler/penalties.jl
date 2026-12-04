@@ -2090,24 +2090,53 @@ function test_compiler_stable_legacy_maxgap()
         @test fb_fresh.penalty == fb_reused.penalty == expected_penalty
 
         # Direct unit checks for _stable_maxgap across float types and edge cases.
-        x, y, z = VI(1), VI(2), VI(3)
+        w, x, y, z = VI(1), VI(2), VI(3), VI(4)
         for T in (Float16, Float32, Float64)
             big = ldexp(one(T), precision(T))
-            f1 = PBO.PBF{VI,T}(T(10), x => big, y => one(T), z => one(T))
-            f2 = PBO.PBF{VI,T}(T(-10), z => -one(T), y => one(T), x => -big)
             expected = big + T(2)
-            @test ToQUBO.Compiler._stable_maxgap(f1) === expected
-            @test ToQUBO.Compiler._stable_maxgap(f2) === expected
+            for perm in ((big, one(T), one(T)), (one(T), big, one(T)), (one(T), one(T), big))
+                f_pos = PBO.PBF{VI,T}(T(10), x => perm[1], y => perm[2], z => perm[3])
+                f_neg = PBO.PBF{VI,T}(T(-10), x => -perm[1], y => perm[2], z => -perm[3])
+                @test ToQUBO.Compiler._stable_maxgap(f_pos) === expected
+                @test ToQUBO.Compiler._stable_maxgap(f_neg) === expected
+            end
 
-            # Subnormal exactness
+            # Exact-mode tie-to-even: 2^p + 1 + 1 + 1 = 2^p + 3 rounds to 2^p + 4,
+            # whereas naive big-first summation stalls at 2^p.
+            @test (((big + one(T)) + one(T)) + one(T)) === big
+            for perm in (
+                (big, one(T), one(T), one(T)),
+                (one(T), one(T), one(T), big),
+            )
+                f_tie = PBO.PBF{VI,T}(w => perm[1], x => perm[2], y => perm[3], z => perm[4])
+                @test ToQUBO.Compiler._stable_maxgap(f_tie) === big + T(4)
+            end
+
+            # Exact-mode MSB carry-out from (2^p - 1) + 0.25 + 0.25 -> 2^p.
+            f_carry = PBO.PBF{VI,T}(x => prevfloat(big), y => T(0.25), z => T(0.25))
+            @test ToQUBO.Compiler._stable_maxgap(f_carry) === big
+
+            # Subnormals: fast path and exact-mode transition.
             sub = nextfloat(zero(T))
             f_sub = PBO.PBF{VI,T}(x => sub, y => sub)
             @test ToQUBO.Compiler._stable_maxgap(f_sub) === T(2) * sub
+            f_sub_exact = PBO.PBF{VI,T}(x => one(T), y => sub, z => sub)
+            @test ToQUBO.Compiler._stable_maxgap(f_sub_exact) === one(T)
+            f_sub_min = PBO.PBF{VI,T}(x => prevfloat(floatmin(T)), y => one(T))
+            @test ToQUBO.Compiler._stable_maxgap(f_sub_min) === one(T)
 
-            # Finite overflow to Inf
+            # Near-overflow and exact overflow threshold.
             fm = floatmax(T)
-            f_ovf = PBO.PBF{VI,T}(x => fm, y => fm)
-            @test ToQUBO.Compiler._stable_maxgap(f_ovf) === T(Inf)
+            half_ulp = ldexp(eps(fm), -1)
+            quarter_ulp = ldexp(eps(fm), -2)
+            @test ToQUBO.Compiler._stable_maxgap(PBO.PBF{VI,T}(x => fm, y => one(T))) === fm
+            @test ToQUBO.Compiler._stable_maxgap(
+                PBO.PBF{VI,T}(x => fm, y => prevfloat(half_ulp)),
+            ) === fm
+            @test ToQUBO.Compiler._stable_maxgap(
+                PBO.PBF{VI,T}(x => fm, y => quarter_ulp, z => quarter_ulp),
+            ) === T(Inf)
+            @test ToQUBO.Compiler._stable_maxgap(PBO.PBF{VI,T}(x => fm, y => fm)) === T(Inf)
 
             # Nonfinite propagation
             f_inf = PBO.PBF{VI,T}(x => one(T), y => T(-Inf))
@@ -2115,15 +2144,43 @@ function test_compiler_stable_legacy_maxgap()
             f_nan = PBO.PBF{VI,T}(x => fm, y => fm, z => T(NaN))
             @test isnan(ToQUBO.Compiler._stable_maxgap(f_nan))
 
-            # Empty / constant-only objective
+            # Empty and constant-only objectives
+            @test ToQUBO.Compiler._stable_maxgap(PBO.PBF{VI,T}()) === zero(T)
             @test ToQUBO.Compiler._stable_maxgap(PBO.PBF{VI,T}(T(5))) === zero(T)
+
+            # Permutation invariance against high-precision single-rounded reference
+            mixed = T[big, -T(0.75), T(0.75), -T(0.5), T(1.5), sub]
+            ref = T(sum(BigFloat.(abs.(mixed); precision = 4096)))
+            vars_6 = VI.(1:length(mixed))
+            for shift in 0:(length(mixed) - 1)
+                rotated = circshift(mixed, shift)
+                f_rot = PBO.PBF{VI,T}(vars_6[i] => rotated[i] for i in eachindex(mixed))
+                @test ToQUBO.Compiler._stable_maxgap(f_rot) === ref
+            end
         end
 
-        # BigFloat falls back to deterministic PBO.varlt traversal.
+        # BigFloat falls back to deterministic PBO.varlt traversal independent of Dict layout.
         let
-            bf1 = PBO.PBF{VI,BigFloat}(x => BigFloat(1), y => BigFloat(2), z => BigFloat(3))
-            bf2 = PBO.PBF{VI,BigFloat}(z => BigFloat(3), x => BigFloat(1), y => BigFloat(2))
-            @test ToQUBO.Compiler._stable_maxgap(bf1) == ToQUBO.Compiler._stable_maxgap(bf2) == BigFloat(6)
+            big_bf = ldexp(BigFloat(1), precision(BigFloat))
+            bf_plain = PBO.PBF{VI,BigFloat}(x => big_bf, y => BigFloat(1), z => BigFloat(1))
+            bf_perturbed = PBO.PBF{VI,BigFloat}()
+            for k in 10:140
+                bf_perturbed[VI(k)] = BigFloat(1)
+            end
+            for k in 10:140
+                bf_perturbed[VI(k)] = BigFloat(0)
+            end
+            bf_perturbed[z] = BigFloat(1)
+            bf_perturbed[x] = big_bf
+            bf_perturbed[y] = BigFloat(1)
+            @test ToQUBO.Compiler._stable_maxgap(bf_plain) ==
+                  ToQUBO.Compiler._stable_maxgap(bf_perturbed) ==
+                  big_bf
+
+            # Placing the small terms before the large term in PBO.varlt order changes the sum.
+            bf_small_first =
+                PBO.PBF{VI,BigFloat}(x => BigFloat(1), y => BigFloat(1), z => big_bf)
+            @test ToQUBO.Compiler._stable_maxgap(bf_small_first) == big_bf + BigFloat(2)
         end
 
         # Default (stable = false) delegates directly to PBO.maxgap.

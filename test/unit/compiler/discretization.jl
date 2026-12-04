@@ -109,20 +109,99 @@ function test_compiler_stable_fractional_discretization()
             @test plain.penalty == expanded.penalty
         end
 
-        # Direct helper checks across floating-point types, single-term, and nonfinite fallback.
-        for T in (Float32, Float64, BigFloat)
-            x, y, z = VI(1), VI(2), VI(3)
-            g1 = PBO.PBF{VI,T}(x => T(0.3), y => T(0.7), z => T(0.1000004))
-            g2 = PBO.PBF{VI,T}(z => T(0.1000004), x => T(0.3), y => T(0.7))
-            ToQUBO.Compiler._discretize!(g1; stable = true)
-            ToQUBO.Compiler._discretize!(g2; stable = true)
-            @test g1 == g2
+        # Negative control: PBO.relaxedgcd depends on input order for this triple,
+        # whereas stable discretization always reduces in sorted numerical order.
+        @test PBO.relaxedgcd([0.3, 0.7, 0.1000004]; tol = 1e-6) !=
+              PBO.relaxedgcd([0.1000004, 0.3, 0.7]; tol = 1e-6)
 
+        # Direct helper checks across floating-point types, key permutations,
+        # zero-dropping, single-term parity, and non-finite fallback.
+        for T in (Float16, Float32, Float64, BigFloat)
+            x, y, z = VI(1), VI(2), VI(3)
+            vals = T[T(0.3), T(0.7), T(0.1000004)]
+            eps_sorted = foldl(
+                (a, b) -> PBO.relaxedgcd(a, b; tol = T(1e-6)),
+                sort(vals),
+            )
+            for perm in ((1, 2, 3), (3, 1, 2), (2, 3, 1))
+                g = PBO.PBF{VI,T}(x => vals[perm[1]], y => vals[perm[2]], z => vals[perm[3]])
+                ToQUBO.Compiler._discretize!(g; stable = true)
+                @test g[x] == round(vals[perm[1]] / eps_sorted; digits = 0)
+                @test g[y] == round(vals[perm[2]] / eps_sorted; digits = 0)
+                @test g[z] == round(vals[perm[3]] / eps_sorted; digits = 0)
+            end
+
+            # Strict PBO.discretize! parity on single-term residuals (including negative).
             single = PBO.PBF{VI,T}(x => T(-0.5))
             single_ref = copy(single)
             ToQUBO.Compiler._discretize!(single; stable = true)
             PBO.discretize!(single_ref)
             @test single == single_ref
+
+            # Non-finite coefficients fall back cleanly to PBO.discretize! to preserve
+            # its non-finite relaxed-GCD behavior.
+            g_nf = PBO.PBF{VI,T}(x => T(0.5), y => T(Inf))
+            g_ref = copy(g_nf)
+            ToQUBO.Compiler._discretize!(g_nf; stable = true)
+            PBO.discretize!(g_ref)
+            @test isequal(Dict(g_nf), Dict(g_ref))
+        end
+
+        # Coefficients that round to zero are dropped from the PBF in both modes.
+        let
+            x, y = VI(1), VI(2)
+            g_stable = PBO.PBF{VI,Float64}(1.0, x => 1e-7, y => 1.0)
+            g_default = copy(g_stable)
+            ToQUBO.Compiler._discretize!(g_stable; stable = true)
+            ToQUBO.Compiler._discretize!(g_default; stable = false)
+            @test g_stable == g_default
+            @test length(g_stable) == 2
+            @test !haskey(g_stable, PBO.Term((x,)))
+            @test g_stable[y] == 1.0
+            @test g_stable[nothing] == 1.0
+        end
+
+        # Certification call sites under heuristic/exact penalty policies stay aligned
+        # with stable fractional discretization across dictionary layouts.
+        for policy in (Attributes.UBPositivePenalty(), Attributes.ObjectiveRangePenalty())
+            function compile_certified_fractional(extra_count)
+                model = ToQUBO.Optimizer{Float64}()
+                vars = MOI.add_variables(model, 3 + extra_count)
+                foreach(v -> MOI.add_constraint(model, v, MOI.ZeroOne()), vars)
+                x, y, z = vars[1:3]
+                extra = vars[4:end]
+                linear = MOI.ScalarAffineTerm.([0.3, 0.7, 0.1000004], [x, y, z])
+                append!(linear, MOI.ScalarAffineTerm.(-1.0, extra))
+                quad = MOI.ScalarQuadraticTerm.(2.0, extra, extra)
+                ci = MOI.add_constraint(
+                    model,
+                    MOI.ScalarQuadraticFunction(quad, linear, 0.0),
+                    MOI.EqualTo(0.0),
+                )
+                MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+                MOI.set(
+                    model,
+                    MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                    MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, x)], 0.0),
+                )
+                MOI.set(model, Attributes.Discretize(), true)
+                MOI.set(model, Attributes.StableCompilation(), true)
+                MOI.set(model, Attributes.PenaltyPolicy(), policy)
+                MOI.optimize!(model)
+                meta = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+                return (;
+                    terms = Dict(Tuple(v.value for v in ω) => c for (ω, c) in model.g[ci]),
+                    penalty = MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci),
+                    legacy_gap = meta["legacy_objective_gap"],
+                    inferred = meta["inferred_penalties"]["constraints"],
+                    fallbacks = meta["fallbacks"],
+                    certified = meta["sufficient_bound"]["certified"],
+                )
+            end
+
+            plain = compile_certified_fractional(0)
+            expanded = compile_certified_fractional(128)
+            @test plain == expanded
         end
 
         # Default (stable = false) preserves PBO.discretize! directly.
@@ -133,16 +212,6 @@ function test_compiler_stable_fractional_discretization()
             ToQUBO.Compiler._discretize!(g_default; stable = false)
             PBO.discretize!(g_pbo)
             @test g_default == g_pbo
-        end
-
-        # Non-finite coefficients fall back cleanly without failing in sort!.
-        let
-            x, y = VI(1), VI(2)
-            g_nf = PBO.PBF{VI,Float64}(x => 0.5, y => Inf)
-            g_ref = copy(g_nf)
-            ToQUBO.Compiler._discretize!(g_nf; stable = true)
-            PBO.discretize!(g_ref)
-            @test isequal(Dict(g_nf), Dict(g_ref))
         end
     end
 
