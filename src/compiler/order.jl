@@ -218,6 +218,51 @@ function _constraint_bounds(model::Virtual.Model, g::PBO.PBF)
     return PBO.bounds(g)
 end
 
+function _is_exact_nonnegative(g::PBO.PBF{VI,T})::Bool where {T<:_ExactSumFloat}
+    l, _ = _exact_pbf_bounds(g)
+    return l >= zero(T)
+end
+
+function _is_exact_nonnegative(g::PBO.PBF{VI,T})::Bool where {T}
+    g_q = _pbf_to_rational(g)
+    isnothing(g_q) && return false
+    l_q, _ = _pbf_bounds_rational(g_q)
+    return l_q >= 0
+end
+
+function _is_exact_nonpositive(g::PBO.PBF{VI,T})::Bool where {T<:_ExactSumFloat}
+    _, u = _exact_pbf_bounds(g)
+    return u <= zero(T)
+end
+
+function _is_exact_nonpositive(g::PBO.PBF{VI,T})::Bool where {T}
+    g_q = _pbf_to_rational(g)
+    isnothing(g_q) && return false
+    _, u_q = _pbf_bounds_rational(g_q)
+    return u_q <= 0
+end
+
+function _exact_slack_upper_bound(
+    g::PBO.PBF{VI,T},
+    s::Union{LT{T},GT{T}},
+) where {T<:_ExactSumFloat}
+    l_exact, u_exact = _exact_pbf_bounds(g)
+    return s isa LT{T} ? abs(l_exact) : abs(u_exact)
+end
+
+function _exact_slack_upper_bound(
+    g::PBO.PBF{VI,T},
+    s::Union{LT{T},GT{T}},
+) where {T}
+    g_q = _pbf_to_rational(g)
+    if isnothing(g_q)
+        l, u = PBO.bounds(g)
+        return s isa LT{T} ? abs(l) : abs(u)
+    end
+    l_q, u_q = _pbf_bounds_rational(g_q)
+    return s isa LT{T} ? _round_up(T, max(zero(l_q), -l_q)) : _round_up(T, max(zero(u_q), u_q))
+end
+
 function _stable_maxgap(f::PBO.PBF{VI,T}) where {T<:_ExactSumFloat}
     value = zero(T)
     exact = nothing

@@ -84,20 +84,34 @@ function _is_nonnegative(g::PBO.PBF{VI,T})::Bool where {T}
     return l >= zero(T)
 end
 
-function _is_nonnegative(model::Virtual.Model{T}, g::PBO.PBF{VI,T})::Bool where {T}
+function _can_use_nonnegative_shortcut(
+    l::T,
+    g::PBO.PBF{VI,T},
+    arch::AbstractArchitecture,
+)::Bool where {T}
+    return l >= zero(T) && (!(arch isa GenericArchitecture) || _is_exact_nonnegative(g))
+end
+
+function _can_use_nonpositive_shortcut(
+    u::T,
+    g::PBO.PBF{VI,T},
+    arch::AbstractArchitecture,
+)::Bool where {T}
+    return u <= zero(T) && (!(arch isa GenericArchitecture) || _is_exact_nonpositive(g))
+end
+
+function _is_nonnegative(
+    model::Virtual.Model{T},
+    g::PBO.PBF{VI,T},
+    arch::AbstractArchitecture = GenericArchitecture(),
+)::Bool where {T}
     l, _ = _constraint_bounds(model, g)
 
-    return l >= zero(T)
+    return _can_use_nonnegative_shortcut(l, g, arch)
 end
 
 function _is_nonpositive(g::PBO.PBF{VI,T})::Bool where {T}
     _, u = PBO.bounds(g)
-
-    return u <= zero(T)
-end
-
-function _is_nonpositive(model::Virtual.Model{T}, g::PBO.PBF{VI,T})::Bool where {T}
-    _, u = _constraint_bounds(model, g)
 
     return u <= zero(T)
 end
@@ -208,7 +222,7 @@ function _inequality_residual(
               (_parse(model, f, s, arch), false)
     discretize = Attributes.discretize(model)
     discretize && _discretize!(model, g)
-    bounds = PBO.bounds(g)
+    bounds = recover_affine ? PBO.bounds(g) : _constraint_bounds(model, g)
 
     if recover_affine
         return _prepare_affine_inequality(model, f, s, g, bounds, discretize, lost; quadratic)
@@ -644,11 +658,9 @@ function constraint(
 
     # Bounds & Slack Variable 
     l, u = _constraint_bounds(model, g)
-    source_verified_zero = false
 
     if l == zero(T) && u == zero(T) # Always feasible
         _verify_constraint_redundancy!(model, ci, f, s, arch, context)
-        source_verified_zero = true
         if _handle_feasible_constraint(
             model,
             _constraint_message("Always-feasible", f, "=", s.value),
@@ -664,13 +676,7 @@ function constraint(
         )
     end
 
-    nonnegative = l >= zero(T)
-    if _is_quadratic_penalty(model, ci) && nonnegative
-        _verify_constraint_sign_definiteness!(
-            model, ci, f, s, g, arch, context;
-            source_verified = source_verified_zero,
-        )
-    end
+    nonnegative = _can_use_nonnegative_shortcut(l, g, arch)
 
     return _equality_penalty(model, ci, g; nonnegative)
 end
@@ -1130,11 +1136,9 @@ function constraint(
 
     # Bounds & Slack Variable 
     l, u = _constraint_bounds(model, g)
-    source_verified_zero = false
 
     if l == zero(T) && u == zero(T) # Always feasible
         _verify_constraint_redundancy!(model, ci, f, s, arch, context)
-        source_verified_zero = true
         if _handle_feasible_constraint(
             model,
             _constraint_message("Always-feasible", f, "=", s.value),
@@ -1150,29 +1154,22 @@ function constraint(
         )
     end
 
-    nonnegative = l >= zero(T)
-    if _is_quadratic_penalty(model, ci)
-        if nonnegative
-            _verify_constraint_sign_definiteness!(
-                model, ci, f, s, g, arch, context;
-                source_verified = source_verified_zero,
-            )
-        else
-            gadget = _boolean_logic_gadget_penalty(model, f, g)
+    nonnegative = _can_use_nonnegative_shortcut(l, g, arch)
+    if _is_quadratic_penalty(model, ci) && !nonnegative
+        gadget = _boolean_logic_gadget_penalty(model, f, g)
 
-            if !isnothing(gadget)
-                gadget_pbf, needs_quadratization = gadget
+        if !isnothing(gadget)
+            gadget_pbf, needs_quadratization = gadget
 
-                if needs_quadratization
-                    MOI.set(model, Attributes.Quadratize(), true)
-                end
-
-                return gadget_pbf
+            if needs_quadratization
+                MOI.set(model, Attributes.Quadratize(), true)
             end
 
-            # Tell the compiler that quadratization is necessary
-            MOI.set(model, Attributes.Quadratize(), true)
+            return gadget_pbf
         end
+
+        # Tell the compiler that quadratization is necessary
+        MOI.set(model, Attributes.Quadratize(), true)
     end
 
     return _equality_penalty(model, ci, g; nonnegative)
@@ -1192,54 +1189,42 @@ _constraint_set_label(::Union{LT,GT}) = "inequality"
 
 _classification_kind_label(::Val{:redundancy}) = "redundancy"
 _classification_kind_label(::Val{:infeasibility}) = "infeasibility"
-_classification_kind_label(::Val{:sign_definiteness}) = "sign definiteness"
 
-function _check_classification_bounds(::Val{:redundancy}, s::EQ, l_q, u_q)
-    return (l_q == 0 && u_q == 0),
-           "bounds [$(l_q), $(u_q)] != [0, 0]",
+_check_classification_bounds(::Val{:redundancy}, ::EQ, l_q, u_q) = (l_q == 0 && u_q == 0)
+_check_classification_bounds(::Val{:redundancy}, ::LT, l_q, u_q) = (u_q <= 0)
+_check_classification_bounds(::Val{:redundancy}, ::GT, l_q, u_q) = (l_q >= 0)
+_check_classification_bounds(::Val{:infeasibility}, ::EQ, l_q, u_q) = (l_q > 0 || u_q < 0)
+_check_classification_bounds(::Val{:infeasibility}, ::LT, l_q, u_q) = (l_q > 0)
+_check_classification_bounds(::Val{:infeasibility}, ::GT, l_q, u_q) = (u_q < 0)
+
+function _classification_failure_detail(::Val{:redundancy}, ::EQ, l_q, u_q)
+    return "bounds [$(l_q), $(u_q)] != [0, 0]",
            "the rounded residual or bound may hide a source violation"
 end
 
-function _check_classification_bounds(::Val{:redundancy}, s::LT, l_q, u_q)
-    return (u_q <= 0),
-           "upper bound $(u_q) > 0",
+function _classification_failure_detail(::Val{:redundancy}, ::LT, l_q, u_q)
+    return "upper bound $(u_q) > 0",
            "the rounded bound may hide a source violation"
 end
 
-function _check_classification_bounds(::Val{:redundancy}, s::GT, l_q, u_q)
-    return (l_q >= 0),
-           "lower bound $(l_q) < 0",
+function _classification_failure_detail(::Val{:redundancy}, ::GT, l_q, u_q)
+    return "lower bound $(l_q) < 0",
            "the rounded bound may hide a source violation"
 end
 
-function _check_classification_bounds(::Val{:infeasibility}, s::EQ, l_q, u_q)
-    return (l_q > 0 || u_q < 0),
-           "bounds [$(l_q), $(u_q)] contain 0",
+function _classification_failure_detail(::Val{:infeasibility}, ::EQ, l_q, u_q)
+    return "bounds [$(l_q), $(u_q)] contain 0",
            "the rounded bound may falsely indicate infeasibility"
 end
 
-function _check_classification_bounds(::Val{:infeasibility}, s::LT, l_q, u_q)
-    return (l_q > 0),
-           "lower bound $(l_q) <= 0",
+function _classification_failure_detail(::Val{:infeasibility}, ::LT, l_q, u_q)
+    return "lower bound $(l_q) <= 0",
            "the rounded bound may falsely indicate infeasibility"
 end
 
-function _check_classification_bounds(::Val{:infeasibility}, s::GT, l_q, u_q)
-    return (u_q < 0),
-           "upper bound $(u_q) >= 0",
+function _classification_failure_detail(::Val{:infeasibility}, ::GT, l_q, u_q)
+    return "upper bound $(u_q) >= 0",
            "the rounded bound may falsely indicate infeasibility"
-end
-
-function _check_classification_bounds(::Val{:sign_definiteness}, s::GT, l_q, u_q)
-    return (u_q <= 0),
-           "upper bound $(u_q) > 0",
-           "the rounded bound may permit a negative linear penalty"
-end
-
-function _check_classification_bounds(::Val{:sign_definiteness}, s::Union{EQ,LT}, l_q, u_q)
-    return (l_q >= 0),
-           "lower bound $(l_q) < 0",
-           "the rounded bound may permit a negative linear penalty"
 end
 
 function _verify_constraint_classification!(
@@ -1249,69 +1234,40 @@ function _verify_constraint_classification!(
     s::Union{EQ{T},LT{T},GT{T}},
     arch::AbstractArchitecture,
     ::_ConstraintFeasibilityContext,
-    kind::Union{Val{:redundancy},Val{:infeasibility},Val{:sign_definiteness}};
-    g::Union{PBO.PBF{VI,T},Nothing} = nothing,
-    source_verified::Bool = false,
+    kind::Union{Val{:redundancy},Val{:infeasibility}},
 ) where {T}
     arch isa GenericArchitecture || return nothing
     isfinite(_constraint_set_rhs(s)) || return nothing
 
-    fn_label = _constraint_function_label(f)
-    set_label = _constraint_set_label(s)
-    kind_label = _classification_kind_label(kind)
-    status = "$(uppercasefirst(fn_label)) $(set_label) $(kind_label) could not be verified in exact arithmetic"
-
-    # The rounded residual can hide a violation, fabricate infeasibility, or
-    # mask a negative residual value during parsing, discretization, or
-    # summation. Prove the classification directly from the exact source.
-    if !source_verified
-        r_q = _parse_set_exact_rational(model, f, s)
-        if isnothing(r_q)
-            compilation_error!(
-                model,
-                "Cannot verify $(kind_label) of $(fn_label) $(set_label) $(ci.value) in exact " *
-                "arithmetic because the source expression or encoded variable expansions " *
-                "could not be converted to exact rationals";
-                status = status,
-            )
-        end
-
-        l_q, u_q = _pbf_bounds_rational(r_q)
-        verified, bound_desc, detail = _check_classification_bounds(kind, s, l_q, u_q)
-        if !verified
-            compilation_error!(
-                model,
-                "Cannot verify $(kind_label) of $(fn_label) $(set_label) $(ci.value) in exact " *
-                "arithmetic (conservative exact $(bound_desc)); $(detail)";
-                status = status,
-            )
-        end
+    # The rounded residual can hide a violation or fabricate infeasibility
+    # during parsing, discretization, or summation. Prove the classification
+    # directly from the exact source.
+    r_q = _parse_set_exact_rational(model, f, s)
+    if isnothing(r_q)
+        fn_label = _constraint_function_label(f)
+        set_label = _constraint_set_label(s)
+        kind_label = _classification_kind_label(kind)
+        compilation_error!(
+            model,
+            "Cannot verify $(kind_label) of $(fn_label) $(set_label) $(ci.value) in exact " *
+            "arithmetic because the source expression or encoded variable expansions " *
+            "could not be converted to exact rationals";
+            status = "$(uppercasefirst(fn_label)) $(set_label) $(kind_label) could not be verified in exact arithmetic",
+        )
     end
 
-    # When emitting a linear sign-definite penalty g (or -g), also prove that
-    # the emitted residual itself is sign-definite in exact arithmetic so float
-    # parse loss cannot emit a negative linear penalty even if the source is nonnegative.
-    if kind === Val(:sign_definiteness) && !isnothing(g)
-        g_q = _pbf_to_rational(g)
-        if isnothing(g_q)
-            compilation_error!(
-                model,
-                "Cannot verify $(kind_label) of emitted $(fn_label) $(set_label) $(ci.value) " *
-                "residual in exact arithmetic";
-                status = status,
-            )
-        end
-
-        lg_q, ug_q = _pbf_bounds_rational(g_q)
-        verified_g, bound_desc_g, detail_g = _check_classification_bounds(kind, s, lg_q, ug_q)
-        if !verified_g
-            compilation_error!(
-                model,
-                "Cannot verify $(kind_label) of emitted $(fn_label) $(set_label) $(ci.value) " *
-                "residual in exact arithmetic (conservative exact $(bound_desc_g)); $(detail_g)";
-                status = status,
-            )
-        end
+    l_q, u_q = _pbf_bounds_rational(r_q)
+    if !_check_classification_bounds(kind, s, l_q, u_q)
+        fn_label = _constraint_function_label(f)
+        set_label = _constraint_set_label(s)
+        kind_label = _classification_kind_label(kind)
+        bound_desc, detail = _classification_failure_detail(kind, s, l_q, u_q)
+        compilation_error!(
+            model,
+            "Cannot verify $(kind_label) of $(fn_label) $(set_label) $(ci.value) in exact " *
+            "arithmetic (conservative exact $(bound_desc)); $(detail)";
+            status = "$(uppercasefirst(fn_label)) $(set_label) $(kind_label) could not be verified in exact arithmetic",
+        )
     end
 
     return nothing
@@ -1323,23 +1279,6 @@ end
 
 function _verify_constraint_infeasibility!(model, ci, f, s, arch, context)
     return _verify_constraint_classification!(model, ci, f, s, arch, context, Val(:infeasibility))
-end
-
-function _verify_constraint_sign_definiteness!(
-    model,
-    ci,
-    f,
-    s,
-    g,
-    arch,
-    context;
-    source_verified::Bool = false,
-)
-    return _verify_constraint_classification!(
-        model, ci, f, s, arch, context, Val(:sign_definiteness);
-        g = g,
-        source_verified = source_verified,
-    )
 end
 
 function _verify_native_quadratic_redundancy!(
@@ -1431,13 +1370,12 @@ function constraint(
         return _unbalanced_penalty(model, ci, g, s)
     end
 
-    if l >= zero(T)
-        _verify_constraint_sign_definiteness!(model, ci, f, s, g, arch, context)
+    if _can_use_nonnegative_shortcut(l, g, arch)
         return g
     end
 
     # Slack Variable
-    S = (zero(T), abs(l))
+    S = (zero(T), l >= zero(T) ? _exact_slack_upper_bound(g, s) : abs(l))
     z = if Attributes.discretize(model)
         variable_ℤ!(model, ci, S)
     else
@@ -1556,13 +1494,12 @@ function constraint(
         return _unbalanced_penalty(model, ci, g, s)
     end
 
-    if u <= zero(T)
-        _verify_constraint_sign_definiteness!(model, ci, f, s, g, arch, context)
+    if _can_use_nonpositive_shortcut(u, g, arch)
         return -g
     end
 
     # Slack Variable
-    S = (zero(T), abs(u))
+    S = (zero(T), u <= zero(T) ? _exact_slack_upper_bound(g, s) : abs(u))
     z = if Attributes.discretize(model)
         variable_ℤ!(model, ci, S)
     else
@@ -1604,11 +1541,9 @@ function constraint(
     end
 
     l, u = _constraint_bounds(model, g)
-    source_verified_zero = false
 
     if l == zero(T) && u == zero(T)
         _verify_constraint_redundancy!(model, ci, f, s, arch, context)
-        source_verified_zero = true
         if _handle_feasible_constraint(
             model,
             _constraint_message("Always-feasible", f, "=", s.value),
@@ -1624,25 +1559,18 @@ function constraint(
         )
     end
 
-    nonnegative = l >= zero(T)
-    if _is_quadratic_penalty(model, ci)
-        if nonnegative
-            _verify_constraint_sign_definiteness!(
-                model, ci, f, s, g, arch, context;
-                source_verified = source_verified_zero,
-            )
-        else
-            gadget = _boolean_logic_gadget_penalty(model, f, g)
+    nonnegative = _can_use_nonnegative_shortcut(l, g, arch)
+    if _is_quadratic_penalty(model, ci) && !nonnegative
+        gadget = _boolean_logic_gadget_penalty(model, f, g)
 
-            if !isnothing(gadget)
-                gadget_pbf, needs_quadratization = gadget
+        if !isnothing(gadget)
+            gadget_pbf, needs_quadratization = gadget
 
-                if needs_quadratization || PBO.degree(gadget_pbf) > 2
-                    MOI.set(model, Attributes.Quadratize(), true)
-                end
-
-                return gadget_pbf
+            if needs_quadratization || PBO.degree(gadget_pbf) > 2
+                MOI.set(model, Attributes.Quadratize(), true)
             end
+
+            return gadget_pbf
         end
     end
 
@@ -1702,11 +1630,10 @@ function constraint(
         _unbalanced_penalty(model, ci, g, s)
     elseif _is_augmented_lagrangian(model, ci)
         _augmented_lagrangian_penalty(model, ci, g, s)
-    elseif l >= zero(T)
-        _verify_constraint_sign_definiteness!(model, ci, f, s, g, arch, context)
+    elseif _can_use_nonnegative_shortcut(l, g, arch)
         g
     else
-        S = (zero(T), abs(l))
+        S = (zero(T), l >= zero(T) ? _exact_slack_upper_bound(g, s) : abs(l))
         z = if Attributes.discretize(model)
             variable_ℤ!(model, ci, S)
         else
@@ -1798,11 +1725,10 @@ function constraint(
         _unbalanced_penalty(model, ci, g, s)
     elseif _is_augmented_lagrangian(model, ci)
         _augmented_lagrangian_penalty(model, ci, g, s)
-    elseif u <= zero(T)
-        _verify_constraint_sign_definiteness!(model, ci, f, s, g, arch, context)
+    elseif _can_use_nonpositive_shortcut(u, g, arch)
         -g
     else
-        S = (zero(T), abs(u))
+        S = (zero(T), u <= zero(T) ? _exact_slack_upper_bound(g, s) : abs(u))
         z = if Attributes.discretize(model)
             variable_ℤ!(model, ci, S)
         else

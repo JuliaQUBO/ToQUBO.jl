@@ -46,25 +46,32 @@ For native scalar equalities (`ScalarAffineFunction`, `ScalarQuadraticFunction`,
 (`ScalarQuadraticFunction` and `ScalarNonlinearFunction` in `LessThan`,
 `GreaterThan`, or `MOI.Interval` lowered to `LessThan`/`GreaterThan`, as well
 as indicator inner constraints) with finite set endpoints, the default
-architecture verifies apparent redundancy, infeasibility, and sign-definite
-linear-penalty shortcuts using conservative termwise exact bounds over the
-encoded domain. For sign-definite linear shortcuts under `QuadraticPenalty`,
-both the exact source residual and the emitted residual are verified so float
-parse loss cannot emit a negative linear penalty. Under
+architecture verifies apparent redundancy and infeasibility from the source
+coefficients using conservative termwise exact bounds over the encoded domain.
+If exact verification fails—including when conservative termwise bounds are
+inconclusive or an expression lacks an exact rational conversion—compilation
+raises `ToQUBO.Compiler.CompilationError` with status `MOI.OTHER_ERROR` rather
+than omitting a violating constraint or misreporting `MOI.INFEASIBLE`.
+
+For sign-definite linear-penalty shortcuts under `QuadraticPenalty`, the default
+architecture also checks that the emitted residual itself is exactly
+sign-definite (`_exact_pbf_bounds` for `Float16`, `Float32`, and `Float64`;
+exact rational bounds for other types). If the emitted residual is not
+provably sign-definite—for example, on decimal ties such as `0.7 == 0.4x + 0.3y`
+or cancelled residuals such as `2^54 - 2^54 y - x y <= 0`—compilation declines
+the linear shortcut and falls back to the ordinary squared-penalty (or
+exact-sized slack plus squared-penalty) path rather than raising a compilation
+error or emitting a negative linear penalty. Under
 [`ToQUBO.Attributes.StableCompilation`](@ref), residual bounds for these
 constraints are computed independently of dictionary traversal order (exact
 single-rounded bounds for `Float16`, `Float32`, and `Float64`; deterministic
 `PBO.varlt` order for other floating-point types), which can change slack
 ranges and branch selection relative to default `PBO.bounds` on ill-conditioned
-residuals. If exact verification fails—including when conservative termwise
-bounds are inconclusive or an expression lacks an exact rational conversion—compilation
-raises `ToQUBO.Compiler.CompilationError` with status `MOI.OTHER_ERROR` rather
-than omitting a violating constraint, misreporting `MOI.INFEASIBLE`, or taking
-an invalid linear-penalty shortcut. Floating-point rounding inside squared
-penalties (`g^2`) and non-quadratic methods (`UnbalancedPenalty`,
-`AugmentedLagrangianPenalty`, `LinearPenalty`) is not rejected by these
-classification guards and continues to be audited by exact penalty
-certification in [`ToQUBO.Attributes.PenaltyPolicyMetadata`](@ref).
+residuals. Floating-point rounding inside squared penalties (`g^2`) and
+non-quadratic methods (`UnbalancedPenalty`, `AugmentedLagrangianPenalty`,
+`LinearPenalty`), as well as parse-time cancellation on retained penalties,
+continues to be audited by exact penalty certification in
+[`ToQUBO.Attributes.PenaltyPolicyMetadata`](@ref).
 
 ## Solve-Result Feasibility
 

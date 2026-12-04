@@ -957,7 +957,7 @@ function _lift_constraint_slacks!(
                 if !(u_lt <= zero(T) && Attributes.ignore_feasible_constraints(model)) &&
                    !_is_unbalanced_penalty(model, ci) &&
                    !_is_augmented_lagrangian(model, ci) &&
-                   l_lt < zero(T)
+                   (f isa SAF{T} ? l_lt < zero(T) : !_can_use_nonnegative_shortcut(l_lt, g_lt, arch))
                     idx <= length(slack_vars) ||
                         return false, "Missing LessThan slack variable on interval constraint $(ci.value)"
                     r_lt = _eval_pbf_rational(g_lt, y_inc)
@@ -982,7 +982,7 @@ function _lift_constraint_slacks!(
                 if !(l_gt >= zero(T) && Attributes.ignore_feasible_constraints(model)) &&
                    !_is_unbalanced_penalty(model, ci) &&
                    !_is_augmented_lagrangian(model, ci) &&
-                   u_gt > zero(T)
+                   (f isa SAF{T} ? u_gt > zero(T) : !_can_use_nonpositive_shortcut(u_gt, g_gt, arch))
                     idx <= length(slack_vars) ||
                         return false, "Missing GreaterThan slack variable on interval constraint $(ci.value)"
                     r_gt = _eval_pbf_rational(g_gt, y_inc)
@@ -1781,7 +1781,7 @@ function _certify_constraint_penalty_rational(
             "Constraint $(id) residual was rounded in floating-point arithmetic or discretization and does not preserve the exact constraint zero set"
         end
 
-        if f isa Union{SQF{T},SNF} && !_is_nonnegative(model, g_disc) &&
+        if f isa Union{SQF{T},SNF} && !_is_nonnegative(model, g_disc, arch) &&
            !isnothing(_boolean_logic_gadget_penalty(model, f, g_disc))
             vars = sort!(
                 collect(union(PBO.variables(p_exact()), PBO.variables(r_raw_q)));
@@ -1810,7 +1810,7 @@ function _certify_constraint_penalty_rational(
             isnothing(min_pos_q) &&
                 return nothing, "Constraint $(id) gadget penalty has no positive violation gap"
             return min_pos_q, nothing
-        elseif _is_nonnegative(model, g_disc)
+        elseif _is_nonnegative(model, g_disc, arch)
             if p_exact() != r_disc_q
                 return nothing,
                 "Constraint $(id) penalty polynomial was rounded in floating-point arithmetic"
@@ -1870,7 +1870,7 @@ function _certify_constraint_penalty_rational(
         isnothing(residual_lt) && return nothing, "Failed to prepare constraint $(id) upper residual"
         l_lt, u_lt = residual_lt.bounds
         if !(u_lt <= zero(T) && Attributes.ignore_feasible_constraints(model))
-            slack_lt = if l_lt < zero(T)
+            slack_lt = if (f isa SAF{T} ? l_lt < zero(T) : !_can_use_nonnegative_shortcut(l_lt, residual_lt.g, arch))
                 idx <= length(slack_vars) ||
                     return nothing, "Missing LessThan slack variable on interval constraint $(id)"
                 sv = slack_vars[idx]
@@ -1902,7 +1902,7 @@ function _certify_constraint_penalty_rational(
         isnothing(residual_gt) && return nothing, "Failed to prepare constraint $(id) lower residual"
         l_gt, u_gt = residual_gt.bounds
         if !(l_gt >= zero(T) && Attributes.ignore_feasible_constraints(model))
-            slack_gt = if u_gt > zero(T)
+            slack_gt = if (f isa SAF{T} ? u_gt > zero(T) : !_can_use_nonpositive_shortcut(u_gt, residual_gt.g, arch))
                 idx <= length(slack_vars) ||
                     return nothing, "Missing GreaterThan slack variable on interval constraint $(id)"
                 sv = slack_vars[idx]
