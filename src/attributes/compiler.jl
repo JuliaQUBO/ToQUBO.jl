@@ -1901,7 +1901,32 @@ end
 @doc raw"""
     StableCompilation()
 
-When set, this boolean flag enables stable reformulation methods, thus yielding predictable results.
+When set, this boolean flag enables additional deterministic ordering and
+stabilized floating-point reductions across Julia versions, precompile caches,
+and dictionary layouts. Some floating-point and metadata limitations remain;
+see below.
+
+Specifically, enabling `StableCompilation()`:
+
+- implies [`StableQuadratization`](@ref) for deterministic higher-order
+  quadratization ordering;
+- emits target objective affine and quadratic terms in canonical target
+  variable index order (preserving input order within repeated keys on the
+  already-QUBO shortcut);
+- sorts finite floating-point coefficients numerically before fractional
+  relaxed-GCD discretization and fractional penalty-gap estimation;
+- computes the `LegacyPenalty` objective gap (`legacy_objective_gap`) and
+  native constraint residual bounds independently of dictionary traversal order
+  (correctly rounded summation—exact sum, rounded once—for `Float16`,
+  `Float32`, and `Float64`, and deterministic `PseudoBooleanOptimization.varlt`
+  order for other floating-point types).
+
+See [Environment-Independence Guarantee and Limitations](@ref) for the complete
+environment-independence guarantee and stated limitations (including
+floating-point polynomial multiplication/squaring inside
+`PseudoBooleanOptimization.jl`, session- and Julia-version-dependent
+`function_type`/`set_type` display strings in `reformulation_metadata`,
+`BigFloat` session precision/rounding, and JSON serialization).
 """
 struct StableCompilation <: CompilerAttribute end
 

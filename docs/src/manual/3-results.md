@@ -353,6 +353,17 @@ full QUBO state back to original variables. Exact auxiliary consistency checks
 and repair remain encoding-specific and are not guaranteed by this metadata
 contract.
 
+To preserve the `0.8.x` metadata schema, `function_type` and `set_type` fields
+are formatted with Julia's `string` display of the MOI function and set types,
+which can vary with the module bindings imported into `Main` and with the Julia
+version's type-printing rules. Likewise, `reformulation_metadata` returns Julia
+`Dict{String,Any}` maps, so serializing object keys in a deterministic
+(e.g. sorted) order is necessary but not sufficient for byte-identical JSON
+across Julia versions; the type display strings and the serializer's float
+formatting must also match. See
+[Environment-Independence Guarantee and Limitations](@ref) for full compiler
+determinism boundaries.
+
 Full reformulation metadata is intentionally generated on request. Dense models
 can create one metadata record per source-to-target expansion term and per
 constraint-encoding term, so the JSON-compatible payload may allocate gigabytes
