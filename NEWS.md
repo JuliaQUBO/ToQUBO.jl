@@ -1,5 +1,27 @@
 # Release Notes
 
+## v0.9.0 - 2026-12-04
+
+### Breaking changes
+
+- Bump `reformulation_metadata` to `schema_version = 2` and canonicalize serialized type strings and tied-ID constraint ordering across metadata, feasibility diagnostics, and penalty policy reasons so those outputs are independent of `Main`-module imports (#292, #293):
+  - `reformulation_metadata`: `function_type`, `set_type`, and encoding/penalty `julia_type` strings now use canonical defining-module paths with `Base.Enum` value parameters formatted as `EnumType(Int)` (for example `MathOptInterface.ScalarAffineFunction{Core.Float64}`, `MathOptInterface.Indicator{MathOptInterface.ActivationCondition(1),MathOptInterface.LessThan{Core.Float64}}`, `ToQUBO.Encoding.Binary{Core.Float64}`, and `ToQUBO.Attributes.UnbalancedPenalty{Core.Float64}`) instead of Julia's session-dependent `string(T)`.
+  - Tied constraint IDs in `source.constraints`, `slack_variables`, `constraint_encodings`, `applied_penalties.constraints`, and `applied_penalties.slack_variables` now sort canonically by `(id, canonical function type, canonical set type)`.
+  - Historical `schema_version = 1` metadata dictionaries and `QUBOTools.AbstractModel` artifacts remain readable via `reformulation_metadata` and `project_source_solution` without mutation or relabeling.
+  - `FeasibilityResult.by_constraint_type` and `FeasibilityResult.soft_by_constraint_type` keys now use canonical `"$(canonical(F)) in $(canonical(S))"` strings, and feasibility measurements / `violations` sort tied constraint IDs by `(id, canonical function type, canonical set type)`.
+  - Embedded `PenaltyPolicyMetadata` / `penalty_policy["incumbent"]["reason"]` strings now format `(F in S)` with canonical type names across incumbent, variable-constraint, and omitted-constraint certification paths.
+  - Downstream consumers that match serialized type names or feasibility keys should update to canonical strings and handle `schema_version` `1` and `2` explicitly.
+
+### Changelog
+
+- Reuse `Compiler._canonical_type_name` and `Compiler._traversal_key` across `src/reformulation.jl`, `src/analysis/feasibility.jl`, `src/compiler/penalties.jl`, and `benchmarks/slack_resolution_analysis.jl`, and update `benchmarks/qoblib/reports/*_pilot.md` to schema version `2` (#292, #293).
+- Document schema v1 → v2 migration, canonical type-string guarantees, and `StableCompilation()` caveats in `docs/src/manual/3-results.md`, `docs/src/manual/4-settings.md`, and API docstrings (#293).
+- Add golden canonical-string tests, compiler-order alignment tests, synthetic `schema_version = 1` reader compatibility tests, penalty-certification reason tests, and fresh-subprocess `Main`-import invariance tests across `StableCompilation(true)` and `StableCompilation(false)` (#293).
+
+### Maintenance
+
+- Synchronize `v0.9.0` version, `docs/Project.toml` self-compatibility (`ToQUBO = "0.9"`), and citation metadata with reserved Zenodo version DOI `10.5281/zenodo.24838398` under evergreen concept DOI `10.5281/zenodo.21763525`. Source licensing remains MPL-2.0; archival publication remains manual and the legacy GitHub-Zenodo integration stays disabled.
+
 ## v0.8.3 - 2026-12-04
 
 ### Breaking changes
