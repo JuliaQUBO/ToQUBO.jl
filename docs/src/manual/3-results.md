@@ -355,12 +355,13 @@ contract.
 
 To preserve the `0.8.x` metadata schema, `function_type` and `set_type` fields
 are formatted with Julia's `string` display of the MOI function and set types,
-which can reflect the module bindings imported into `Main` in the active
-session. Likewise, `reformulation_metadata` returns Julia `Dict{String,Any}`
-maps, so callers requiring byte-identical JSON files across Julia versions
-should serialize object keys in sorted order; see
-[Environment-Independence Guarantee and Limitations](@ref) for full compiler
-determinism boundaries.
+which can vary with the module bindings imported into `Main` and with the Julia
+version's type-printing rules. Likewise, `reformulation_metadata` returns Julia
+`Dict{String,Any}` maps, so sorting object keys during serialization is
+necessary (though not alone sufficient alongside type display strings and
+serializer float formatting) for byte-identical JSON files across Julia
+versions; see [Environment-Independence Guarantee and Limitations](@ref) for
+full compiler determinism boundaries.
 
 Full reformulation metadata is intentionally generated on request. Dense models
 can create one metadata record per source-to-target expansion term and per

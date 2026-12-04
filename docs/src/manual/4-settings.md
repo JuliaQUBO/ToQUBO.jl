@@ -14,65 +14,89 @@ pair.
 
 ### Environment-Independence Guarantee and Limitations
 
-ToQUBO separates guarantees that hold unconditionally from additional
-stabilizations enabled by [`ToQUBO.Attributes.StableCompilation`](@ref), and
-explicitly scopes the remaining floating-point and metadata boundaries across
-Julia versions, precompile caches, and dictionary layouts.
+Hash-table slot order and type/identity hashes can change across Julia
+versions, precompile caches, and dictionary layouts. ToQUBO separates
+guarantees that hold in all modes from additional stabilizations enabled via
 
-**Guaranteed in default mode (`StableCompilation() == false`):**
+```julia
+MOI.set(model, ToQUBO.Attributes.StableCompilation(), true)
+```
 
-- Constraint and variable maps (`model.g`, `model.h`, `model.s`, and inferred
-  penalty records) are traversed in deterministic order keyed by index value
-  and canonical module-qualified type names during Hamiltonian assembly,
-  penalty certification, and penalty-policy metadata recording.
+and explicitly scopes the remaining floating-point, evaluation, and metadata
+boundaries.
+
+**Guaranteed in all modes (including the default, `StableCompilation() == false`):**
+
+- Constraint and variable maps (constraint penalties, variable-encoding
+  penalties, slack-variable penalties, and per-constraint/per-variable penalty
+  entries in [`ToQUBO.Attributes.PenaltyPolicyMetadata`](@ref)) are traversed
+  in deterministic order keyed by index value and canonical module-qualified
+  type names during Hamiltonian assembly, penalty certification, and metadata
+  recording.
 - Integral constraint residuals are normalized by their exact positive
   arbitrary-precision integer GCD independently of dictionary order.
-- Finite affine inequalities use exact rational verification and covering
-  recovery on disputed bounds; native scalar equalities and non-affine
-  inequalities (including lowered `MOI.Interval` and indicator inner
-  constraints) verify apparent redundancy and infeasibility in exact
-  arithmetic and decline unverified sign-definite linear shortcuts.
+- Finite affine inequalities use exact rational verification and equivalent
+  Boolean coefficient-capping recovery when rounded bounds are in dispute;
+  native scalar equalities and non-affine inequalities (including lowered
+  `MOI.Interval` and indicator inner constraints) verify apparent redundancy
+  and infeasibility in exact arithmetic and fall back from sign-definite
+  linear-penalty shortcuts whenever the emitted residual is not provably
+  sign-definite.
 - SOS1 one-hot/domain-wall zero-term selection, heuristic penalty scans,
   conflicting-incumbent alias checks, and `reformulation_metadata` term
   records use deterministic ordering independent of `Dict` hash slots.
+
+In default mode (`StableCompilation() == false`), the floating-point reductions
+and output orderings listed below still follow dictionary iteration order.
 
 **Additional guarantees when `StableCompilation() == true`:**
 
 - Enables [`ToQUBO.Attributes.StableQuadratization`](@ref) so higher-order
   quadratization auxiliary variables and terms are generated in deterministic
   order.
-- Emits target objective affine and quadratic terms in canonical variable
-  index order.
+- Emits the compiled target objective's affine and quadratic terms in canonical
+  variable index order as described above.
 - Sorts finite floating-point coefficients numerically before fractional
-  relaxed-GCD constraint discretization (`_discretize!`) and fractional
-  penalty-gap estimation (`_positive_penalty_gap`).
+  relaxed-GCD constraint discretization and fractional penalty-gap estimation.
 - Computes the `LegacyPenalty` objective gap estimate (`legacy_objective_gap`
   in [`ToQUBO.Attributes.PenaltyPolicyMetadata`](@ref)) and native constraint
-  residual bounds independently of dictionary traversal order—using exact
-  single-rounded IEEE-754 summation for `Float16`, `Float32`, and `Float64`,
-  and deterministic `PBO.varlt` order for other `AbstractFloat` types.
+  residual bounds independently of dictionary traversal order—using correctly
+  rounded summation (exact sum, rounded once) for `Float16`, `Float32`, and
+  `Float64`, and deterministic `PseudoBooleanOptimization.varlt` order for
+  other `AbstractFloat` types.
 
 **Stated limitations (not guaranteed by `StableCompilation()`):**
 
 - *Pseudo-Boolean polynomial multiplication and parse accumulation:*
   Polynomial products and squaring inside `PseudoBooleanOptimization.jl`
-  (`g^2`, indicator `yi * h`, SOS1 `w * ξ^2`) and floating-point accumulation
-  of repeated terms during parsing still add floating-point terms in `PBO.PBF`
-  dictionary iteration order. On ill-conditioned residuals where terms cancel
-  near machine precision, rounded squared penalties can differ across Julia
-  versions or dictionary layouts; exact penalty certification in
-  [`ToQUBO.Attributes.PenaltyPolicyMetadata`](@ref) audits these penalties and
-  marks rounded squares uncertified (`sufficient_bound["certified"] == false`).
+  (`g^2`, indicator activation products, SOS1 auxiliary products) and
+  floating-point accumulation of repeated terms during parsing still sum
+  floating-point terms in `PBO.PBF` dictionary iteration order. Rounded
+  coefficients can differ in their last bits whenever these operations are
+  inexact; on ill-conditioned residuals where terms cancel near machine
+  precision, the differences can be significant. Exact penalty certification
+  evaluates penalties in exact arithmetic and reports
+  `PenaltyPolicyMetadata()["sufficient_bound"]["certified"] == false` whenever
+  floating-point rounding or parse/assembly loss prevents proving sufficiency.
+- *Floating-point evaluation:* Post-solve floating-point objective and
+  source-objective evaluation of child-optimizer samples can still depend on
+  floating-point arithmetic order.
+- *`BigFloat` session settings:* For `BigFloat` models, deterministic
+  `PseudoBooleanOptimization.varlt` ordering removes dictionary-layout
+  dependence, but numeric results still depend on the active session's
+  `BigFloat` precision (`setprecision`) and rounding mode.
 - *Reformulation metadata type strings (`function_type`, `set_type`):*
   [`ToQUBO.reformulation_metadata`](@ref) formats `function_type` and
   `set_type` with Julia's `string(F)` / `string(S)` to preserve the `0.8.x`
-  metadata schema. Those display strings can depend on which module bindings
-  are imported into `Main` in the active session (internal compiler traversal
-  uses canonical module-qualified type names).
-- *JSON object-key ordering:* `reformulation_metadata` returns standard Julia
-  `Dict{String,Any}` objects; deterministic JSON key ordering on disk is the
-  responsibility of the caller's JSON serializer (for example, sorted-key
-  serialization).
+  metadata schema. Those display strings can depend on both the module bindings
+  imported into `Main` in the active session and the Julia version's
+  type-printing rules (whereas internal compiler traversal uses canonical
+  module-qualified type names).
+- *JSON serialization:* `reformulation_metadata` returns standard Julia
+  `Dict{String,Any}` objects. Serializing object keys in sorted order is
+  necessary for deterministic JSON output on disk, though not alone sufficient
+  across Julia versions alongside type display strings and serializer
+  floating-point formatting.
 - *Upstream MOI canonicalization and child optimizers:* Floating-point
   canonicalization performed by MOI/JuMP before a constraint reaches ToQUBO
   and stochastic/heuristic child QUBO samplers lie outside
