@@ -1,10 +1,17 @@
 # Normalize an integral constraint residual by its exact positive coefficient GCD,
 # preserving its zeros and sign independently of term iteration order. Use
 # arbitrary-precision integers for the GCD so large integral floating-point
-# coefficients cannot overflow a machine integer. Fractional residuals retain
-# PBO's approximate discretization.
-function _discretize!(g::PBO.PBF{VI,T}) where {T}
+# coefficients cannot overflow a machine integer. Fractional residuals use
+# PBO's approximate discretization, sorting finite floating-point coefficients
+# first when `stable` is true.
+function _discretize!(g::PBO.PBF{VI,T}; stable::Bool = false) where {T}
     if !_is_integer_valued(g)
+        if stable && T <: AbstractFloat && all(isfinite, values(g))
+            ε = _stable_fractional_mingap(g)
+            map!(c -> round(c / ε; digits = 0), g)
+            return g
+        end
+
         return PBO.discretize!(g)
     end
 
@@ -20,6 +27,10 @@ function _discretize!(g::PBO.PBF{VI,T}) where {T}
     end
 
     return g
+end
+
+function _discretize!(model::Virtual.Model, g::PBO.PBF{VI,T}) where {T}
+    return _discretize!(g; stable = Attributes.stable_compilation(model))
 end
 
 function constraints!(model::Virtual.Model, arch::AbstractArchitecture)
@@ -179,7 +190,7 @@ function _inequality_residual(
     g, lost = recover_affine ? _parse_affine_inequality(model, f, s) :
               (_parse(model, f, s, arch), false)
     discretize = Attributes.discretize(model)
-    discretize && _discretize!(g)
+    discretize && _discretize!(model, g)
     bounds = PBO.bounds(g)
 
     if recover_affine
@@ -611,7 +622,7 @@ function constraint(
     g = _parse(model, f, s, arch)
 
     if Attributes.discretize(model)
-        _discretize!(g)
+        _discretize!(model, g)
     end
 
     # Bounds & Slack Variable 
@@ -1085,7 +1096,7 @@ function constraint(
     g = _parse(model, f, s, arch)
 
     if Attributes.discretize(model)
-        _discretize!(g)
+        _discretize!(model, g)
     end
 
     # Bounds & Slack Variable 
@@ -1224,7 +1235,7 @@ function constraint(
     g = _parse(model, f, s, arch)
 
     if Attributes.discretize(model)
-        _discretize!(g)
+        _discretize!(model, g)
     end
 
     # Bounds & Slack Variable 
@@ -1347,7 +1358,7 @@ function constraint(
     g = _parse(model, f, s, arch)
 
     if Attributes.discretize(model)
-        _discretize!(g)
+        _discretize!(model, g)
     end
 
     # Bounds & Slack Variable 
@@ -1418,7 +1429,7 @@ function constraint(
     g = _parse(model, f, s, arch)
 
     if Attributes.discretize(model)
-        _discretize!(g)
+        _discretize!(model, g)
     end
 
     l, u = PBO.bounds(g)
@@ -1482,7 +1493,7 @@ function constraint(
     g = _parse(model, f, s, arch)
 
     if Attributes.discretize(model)
-        _discretize!(g)
+        _discretize!(model, g)
     end
 
     l, u = PBO.bounds(g)
@@ -1575,7 +1586,7 @@ function constraint(
     g = _parse(model, f, s, arch)
 
     if Attributes.discretize(model)
-        _discretize!(g)
+        _discretize!(model, g)
     end
 
     l, u = PBO.bounds(g)

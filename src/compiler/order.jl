@@ -68,3 +68,84 @@ end
 
 # Deterministic key of a pseudo-Boolean term: its variable indices.
 _term_order_key(ω::PBO.Term) = Int[v.value for v in ω.ω]
+
+# Deterministic fractional approximate-GCD reduction matching PBO.mingap's
+# tolerance and empty/single-element conventions.
+function _stable_fractional_mingap(p::PBO.PBF{VI,T}) where {T<:AbstractFloat}
+    tol = T(1e-6)
+    if all(isfinite, values(p))
+        coefficients = sort!(collect(values(p)))
+        isempty(coefficients) && return one(T)
+        length(coefficients) == 1 && return first(coefficients)
+        return foldl((x, y) -> PBO.relaxedgcd(x, y; tol), coefficients)
+    end
+
+    return PBO.mingap(p; tol)
+end
+
+const _ExactSumFloat = Union{Float16,Float32,Float64}
+
+function _exact_sum_dyadic(x::T) where {T<:_ExactSumFloat}
+    iszero(x) && return Int64(0), 0
+    fraction, exponent = frexp(x)
+    mantissa = Int64(ldexp(fraction, precision(T)))
+    zeros = trailing_zeros(mantissa)
+    return mantissa >> zeros, exponent - precision(T) + zeros
+end
+
+function _add_exact_dyadic(exact::Tuple{BigInt,Int}, term::_ExactSumFloat)
+    iszero(term) && return exact
+    n, exponent = exact
+    mantissa, term_exponent = _exact_sum_dyadic(term)
+    if term_exponent == exponent
+        return n + mantissa, exponent
+    elseif term_exponent > exponent
+        return n + (BigInt(mantissa) << (term_exponent - exponent)), exponent
+    else
+        return (n << (exponent - term_exponent)) + mantissa, term_exponent
+    end
+end
+
+function _finish_exact_dyadic(::Type{T}, exact::Tuple{BigInt,Int}) where {T<:_ExactSumFloat}
+    n, exponent = exact
+    iszero(n) && return zero(T)
+    shift = max(0, ndigits(abs(n); base = 2) - precision(T))
+    significand = round(BigInt, n // (BigInt(1) << shift))
+    return ldexp(T(significand), exponent + shift)
+end
+
+function _stable_maxgap(f::PBO.PBF{VI,T}) where {T<:_ExactSumFloat}
+    value = zero(T)
+    exact = nothing
+
+    for (ω, c) in f
+        isempty(ω) && continue
+        mag = abs(c)
+        total = value + mag
+
+        if exact === missing || !isfinite(mag)
+            exact = missing
+        elseif exact isa Tuple{BigInt,Int}
+            exact = _add_exact_dyadic(exact, mag)
+        elseif !(
+            isfinite(total) &&
+            (value >= mag ? (total - value == mag) : (total - mag == value))
+        )
+            m, e = _exact_sum_dyadic(value)
+            exact = _add_exact_dyadic((BigInt(m), e), mag)
+        end
+
+        value = total
+    end
+
+    return exact isa Tuple{BigInt,Int} ? _finish_exact_dyadic(T, exact) : value
+end
+
+function _stable_maxgap(f::PBO.PBF{VI,T}) where {T<:AbstractFloat}
+    total = zero(T)
+    for (ω, c) in _ordered_heuristic_terms(f)
+        isempty(ω) && continue
+        total += abs(c)
+    end
+    return total
+end

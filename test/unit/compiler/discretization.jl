@@ -70,3 +70,81 @@ function test_compiler_integer_discretization()
 
     return nothing
 end
+
+function test_compiler_stable_fractional_discretization()
+    @testset "Stable fractional constraint discretization" begin
+        function compile_fractional(coeffs, extra_count; stable::Bool)
+            model = ToQUBO.Optimizer{Float64}()
+            vars = MOI.add_variables(model, 3 + extra_count)
+            foreach(v -> MOI.add_constraint(model, v, MOI.ZeroOne()), vars)
+            x, y, z = vars[1:3]
+            extra = vars[4:end]
+            linear = MOI.ScalarAffineTerm.(coeffs, [x, y, z])
+            append!(linear, MOI.ScalarAffineTerm.(-1.0, extra))
+            quad = MOI.ScalarQuadraticTerm.(2.0, extra, extra)
+            ci = MOI.add_constraint(
+                model,
+                MOI.ScalarQuadraticFunction(quad, linear, 0.0),
+                MOI.EqualTo(0.0),
+            )
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(
+                model,
+                MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, x)], 0.0),
+            )
+            MOI.set(model, Attributes.Discretize(), true)
+            MOI.set(model, Attributes.StableCompilation(), stable)
+            MOI.optimize!(model)
+            return (;
+                terms = Dict(Tuple(v.value for v in ω) => c for (ω, c) in model.g[ci]),
+                penalty = MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci),
+            )
+        end
+
+        for coeffs in ([0.3, 0.7, 0.1000004], [0.3, 0.7, 0.1000003])
+            plain = compile_fractional(coeffs, 0; stable = true)
+            expanded = compile_fractional(coeffs, 128; stable = true)
+            @test plain.terms == expanded.terms
+            @test plain.penalty == expanded.penalty
+        end
+
+        # Direct helper checks across floating-point types, single-term, and nonfinite fallback.
+        for T in (Float32, Float64, BigFloat)
+            x, y, z = VI(1), VI(2), VI(3)
+            g1 = PBO.PBF{VI,T}(x => T(0.3), y => T(0.7), z => T(0.1000004))
+            g2 = PBO.PBF{VI,T}(z => T(0.1000004), x => T(0.3), y => T(0.7))
+            ToQUBO.Compiler._discretize!(g1; stable = true)
+            ToQUBO.Compiler._discretize!(g2; stable = true)
+            @test g1 == g2
+
+            single = PBO.PBF{VI,T}(x => T(-0.5))
+            single_ref = copy(single)
+            ToQUBO.Compiler._discretize!(single; stable = true)
+            PBO.discretize!(single_ref)
+            @test single == single_ref
+        end
+
+        # Default (stable = false) preserves PBO.discretize! directly.
+        let
+            x, y, z = VI(1), VI(2), VI(3)
+            g_default = PBO.PBF{VI,Float64}(x => 0.3, y => 0.7, z => 0.1000004)
+            g_pbo = copy(g_default)
+            ToQUBO.Compiler._discretize!(g_default; stable = false)
+            PBO.discretize!(g_pbo)
+            @test g_default == g_pbo
+        end
+
+        # Non-finite coefficients fall back cleanly without failing in sort!.
+        let
+            x, y = VI(1), VI(2)
+            g_nf = PBO.PBF{VI,Float64}(x => 0.5, y => Inf)
+            g_ref = copy(g_nf)
+            ToQUBO.Compiler._discretize!(g_nf; stable = true)
+            PBO.discretize!(g_ref)
+            @test isequal(Dict(g_nf), Dict(g_ref))
+        end
+    end
+
+    return nothing
+end

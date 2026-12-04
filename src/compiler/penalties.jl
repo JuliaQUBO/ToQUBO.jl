@@ -833,7 +833,7 @@ function _is_exact_scalar_discretization(
     g_raw, lost = is_affine_inequality ? _parse_affine_inequality(model, f, s) :
                   (_parse(model, f, s, arch), false)
     g_disc = copy(g_raw)
-    _discretize!(g_disc)
+    _discretize!(model, g_disc)
     if is_affine_inequality
         residual = _prepare_affine_inequality(model, f, s, g_disc, PBO.bounds(g_disc), true, lost)
         isnothing(residual) && return false
@@ -1773,7 +1773,7 @@ function _certify_constraint_penalty_rational(
             return nothing, "Constraint $(id) residual could not be parsed in exact arithmetic"
 
         g_disc = _parse(model, f, s, arch)
-        Attributes.discretize(model) && _discretize!(g_disc)
+        Attributes.discretize(model) && _discretize!(model, g_disc)
         r_disc_q = _pbf_to_rational(g_disc)
 
         if isnothing(r_disc_q) || !_is_positive_rational_multiple(r_disc_q, r_raw_q)
@@ -3298,19 +3298,18 @@ function _positive_penalty_gap(model::Virtual.Model, p::PBO.PBF{VI,T}) where {T}
     end
 
     if Attributes.stable_compilation(model) && T <: AbstractFloat
-        tol = T(1e-6)
-        if all(isfinite, values(p))
-            # PBO's relaxed GCD is order-dependent. Include the constant term
-            # and fix both the coefficient order and the reduction grouping.
-            coefficients = sort!(collect(values(p)))
-            gap = foldl((x, y) -> PBO.relaxedgcd(x, y; tol), coefficients)
-            return gap, "pbo_mingap"
-        end
-
-        return PBO.mingap(p; tol), "pbo_mingap"
+        return _stable_fractional_mingap(p), "pbo_mingap"
     end
 
     return PBO.mingap(p), "pbo_mingap"
+end
+
+function _objective_maxgap(model::Virtual.Model{T}) where {T}
+    if Attributes.stable_compilation(model) && T <: AbstractFloat
+        return _stable_maxgap(model.f)
+    end
+
+    return PBO.maxgap(model.f)
 end
 
 function _inferred_penalty_factor(
@@ -3716,7 +3715,7 @@ function penalties!(model::Virtual.Model{T}, arch::AbstractArchitecture) where {
     # Adjust Sign
     σ = MOI.get(model, MOI.ObjectiveSense()) === MOI.MAX_SENSE ? -1 : 1
 
-    δ = PBO.maxgap(model.f)
+    δ = _objective_maxgap(model)
     scan = if Attributes.penalty_policy(model) isa _HEURISTIC_PENALTY_POLICIES
         _objective_penalty_scan(model.f)
     else
