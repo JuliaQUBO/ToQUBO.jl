@@ -209,7 +209,12 @@ Soft constraints still have their residuals and violation magnitudes measured:
   hard-constraint fields (`violation_count`, `max_violation`,
   `total_violation`, `by_constraint_type`), and `FeasibilityReport` exposes
   `soft_violation_count`, `soft_max_violation`, and `soft_total_violation`
-  across the summarized results.
+  across the summarized results. Dictionary keys in `by_constraint_type` and
+  `soft_by_constraint_type` use canonical defining-module type names
+  (`"<canonical function type> in <canonical set type>"`, e.g.,
+  `"MathOptInterface.ScalarAffineFunction{Core.Float64} in MathOptInterface.LessThan{Core.Float64}"`)
+  and measurements are sorted by canonical constraint traversal order,
+  independently of `Main` imports.
 
 ## Objective Value
 
@@ -353,14 +358,53 @@ full QUBO state back to original variables. Exact auxiliary consistency checks
 and repair remain encoding-specific and are not guaranteed by this metadata
 contract.
 
-To preserve the `0.8.x` metadata schema, `function_type` and `set_type` fields
-are formatted with Julia's `string` display of the MOI function and set types,
-which can vary with the module bindings imported into `Main` and with the Julia
-version's type-printing rules. Likewise, `reformulation_metadata` returns Julia
-`Dict{String,Any}` maps, so serializing object keys in a deterministic
-(e.g. sorted) order is necessary but not sufficient for byte-identical JSON
-across Julia versions; the type display strings and the serializer's float
-formatting must also match. See
+`reformulation_metadata` emits **`schema_version = 2`** (starting in `v0.9.0`).
+All type strings (`function_type`, `set_type`, and `julia_type`) are formatted
+with canonical defining-module names rather than Julia's session-dependent
+`string(T)`:
+
+- Concrete types use defining module paths with no spaces between parameters
+  (including `Core.` / `Base.` qualifiers for primitives, e.g.,
+  `MathOptInterface.ScalarAffineFunction{Core.Float64}`).
+- `Base.Enum` value parameters are tagged with their canonical enum type and
+  integer value (e.g., `MathOptInterface.ActivationCondition(1)`).
+- Constraint arrays (`source.constraints`, `slack_variables`,
+  `constraint_encodings`, `applied_penalties.constraints`, and
+  `applied_penalties.slack_variables`) sort tied constraint IDs using
+  the same canonical traversal key used internally by the compiler.
+- Treat canonical type strings as opaque machine identifiers (not executable
+  Julia expressions). They are independent of `Main` imports for built-in type
+  and value-parameter structures (types, unions, binders, varargs, enums,
+  numbers, characters, symbols, tuples); custom non-built-in value parameters
+  fall back to type-tagged `repr`, and same-named `TypeVar` binders are not
+  distinguished by identity.
+
+**Migration from `schema_version = 1` (`v0.8.x`) to `schema_version = 2` (`v0.9.0`):**
+
+| Field / Example | `schema_version = 1` (`v0.8.x`, `Main`-dependent) | `schema_version = 2` (`v0.9.0+`, canonical) |
+| :--- | :--- | :--- |
+| `function_type` | `"MathOptInterface.ScalarAffineFunction{Float64}"` or `"ScalarAffineFunction{Float64}"` | `"MathOptInterface.ScalarAffineFunction{Core.Float64}"` |
+| `set_type` | `"MathOptInterface.LessThan{Float64}"` or `"LessThan{Float64}"` | `"MathOptInterface.LessThan{Core.Float64}"` |
+| `set_type` (`Indicator`) | `"MathOptInterface.Indicator{MathOptInterface.ACTIVATE_ON_ONE, MathOptInterface.LessThan{Float64}}"` | `"MathOptInterface.Indicator{MathOptInterface.ActivationCondition(1),MathOptInterface.LessThan{Core.Float64}}"` |
+| `julia_type` (encoding) | `"ToQUBO.Encoding.Binary{Float64}"` or `"Binary{Float64}"` | `"ToQUBO.Encoding.Binary{Core.Float64}"` |
+| `julia_type` (penalty) | `"ToQUBO.Attributes.UnbalancedPenalty{Float64}"` | `"ToQUBO.Attributes.UnbalancedPenalty{Core.Float64}"` |
+
+- Consumers matching type strings should branch on `metadata["schema_version"]`
+  and must not compare raw type strings across v1 and v2 artifacts.
+- Tied constraint IDs can appear in a different order than in `v0.8.x` clean or
+  import-modified sessions.
+- Existing serialized `schema_version == 1` metadata dictionaries remain
+  readable by `ToQUBO.reformulation_metadata`, `ToQUBO.original_variables`,
+  `ToQUBO.auxiliary_variables`, and `ToQUBO.project_original_state` without
+  altering their stored version or strings.
+- Downstream exporters that pin `src/reformulation.jl` hashes must re-qualify
+  against `v0.9.0` (comparing native and streamed metadata) before adopting
+  schema v2.
+
+Likewise, `reformulation_metadata` returns standard Julia `Dict{String,Any}`
+maps, so serializing object keys in a deterministic (e.g. sorted) order is
+necessary but not sufficient for byte-identical JSON across Julia versions; the
+serializer's float formatting must also match. See
 [Environment-Independence Guarantee and Limitations](@ref) for full compiler
 determinism boundaries.
 

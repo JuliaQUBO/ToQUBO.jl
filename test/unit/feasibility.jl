@@ -386,9 +386,9 @@ function test_feasibility_soft_constraints()
     @test r1.soft_violation_count == 1
     @test r1.soft_max_violation ≈ 1.0
     @test r1.soft_total_violation ≈ 1.0
-    @test haskey(r1.by_constraint_type, "$(MOI.ScalarAffineFunction{Float64}) in $(MOI.LessThan{Float64})")
-    @test haskey(r1.soft_by_constraint_type, "$(MOI.ScalarAffineFunction{Float64}) in $(MOI.GreaterThan{Float64})")
-    @test r1.soft_by_constraint_type["$(MOI.ScalarAffineFunction{Float64}) in $(MOI.GreaterThan{Float64})"].violation_count == 1
+    @test haskey(r1.by_constraint_type, "MathOptInterface.ScalarAffineFunction{Core.Float64} in MathOptInterface.LessThan{Core.Float64}")
+    @test haskey(r1.soft_by_constraint_type, "MathOptInterface.ScalarAffineFunction{Core.Float64} in MathOptInterface.GreaterThan{Core.Float64}")
+    @test r1.soft_by_constraint_type["MathOptInterface.ScalarAffineFunction{Core.Float64} in MathOptInterface.GreaterThan{Core.Float64}"].violation_count == 1
 
     @test report.soft_violation_count >= 1
     @test report.soft_max_violation >= 1.0
