@@ -1418,6 +1418,11 @@ end
 
 When set, constraints whose encoded residual is provably always feasible are
 ignored instead of being added as penalty terms.
+
+With the default architecture, direct finite scalar affine and quadratic
+inequalities whose rounded bounds indicate redundancy are checked in exact
+arithmetic before omission or retention; see the manual section on
+*Constraint Feasibility Actions*.
 """
 struct IgnoreFeasibleConstraints <: CompilerAttribute end
 

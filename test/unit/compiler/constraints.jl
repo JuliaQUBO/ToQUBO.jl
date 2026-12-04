@@ -252,6 +252,266 @@ function test_compiler_constraints_quadratic_greater_than_always_feasible()
     return nothing
 end
 
+struct _QuadraticGuardTestArchitecture <: QUBOTools.AbstractArchitecture end
+
+function test_compiler_quadratic_inequality_bound_rounding()
+    limit = 2.0^54
+    arch = ToQUBO.Compiler.GenericArchitecture()
+    for discretize in (false, true), σ in (1.0, -1.0), diagonal in (false, true)
+        function fixture((quadratic, affine), margin, ignore_feasible)
+            model = ToQUBO.Optimizer{Float64}()
+            (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
+            quad_term = MOI.ScalarQuadraticTerm(σ * quadratic, diagonal ? y : x, y)
+            affine_term = MOI.ScalarAffineTerm(σ * affine, y)
+            f = MOI.ScalarQuadraticFunction([quad_term], [affine_term], 0.0)
+            rhs = σ * (limit + margin)
+            s = σ > 0 ? MOI.LessThan(rhs) : MOI.GreaterThan(rhs)
+            ci = MOI.add_constraint(model, f, s)
+            obj = MOI.ScalarAffineFunction(
+                [MOI.ScalarAffineTerm(-1.0, x), MOI.ScalarAffineTerm(-1.0, y)],
+                0.0,
+            )
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(model, MOI.ObjectiveFunction{typeof(obj)}(), obj)
+            MOI.set(model, Attributes.Discretize(), discretize)
+            MOI.set(model, Attributes.IgnoreFeasibleConstraints(), ignore_feasible)
+            MOI.set(model, Attributes.Warnings(), false)
+            return model, ci
+        end
+
+        # Both bilinear rows violate the exact bound by one at (1, 1). If
+        # the small term is visited after the two large terms cancel, swap
+        # the magnitudes between the same two monomials. The diagonal row
+        # instead loses the unit term while the residual is constructed.
+        variants = diagonal ? ((2.0 * limit, 1.0),) : ((1.0, limit), (limit, 1.0))
+        choice = findfirst(variants) do coefficients
+            probe, ci = fixture(coefficients, 0.0, true)
+            ToQUBO.Compiler.variables!(probe, arch)
+            f = MOI.get(probe, MOI.ConstraintFunction(), ci)
+            s = MOI.get(probe, MOI.ConstraintSet(), ci)
+            g = ToQUBO.Compiler._parse(probe, f, s, arch)
+            discretize && ToQUBO.Compiler._discretize!(g)
+            l, u = PBO.bounds(g)
+            return σ > 0 ? u <= 0 : l >= 0
+        end
+        @test !isnothing(choice)
+        isnothing(choice) && continue
+
+        for (margin, ignore_feasible) in ((0.0, true), (0.0, false), (4.0, true), (4.0, false))
+            model, ci = fixture(variants[choice], margin, ignore_feasible)
+            if iszero(margin)
+                err = try
+                    MOI.optimize!(model)
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa ToQUBO.Compiler.CompilationError
+                @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+                @test occursin("Quadratic inequality redundancy", MOI.get(model, MOI.RawStatusString()))
+                msg = sprint(showerror, err)
+                @test occursin("quadratic inequality $(ci.value) in exact", msg)
+                @test occursin(
+                    σ > 0 ? "conservative exact upper bound" : "conservative exact lower bound",
+                    msg,
+                )
+            else
+                MOI.optimize!(model)
+                if ignore_feasible
+                    @test isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+                    metadata = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+                    @test metadata["sufficient_bound"]["certified"] === true
+                else
+                    @test !isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+                end
+            end
+        end
+
+        # Verify MOI.Interval delegation (both compiler-direct and bridged MOI paths)
+        # for finite violating and redundant endpoints.
+        if !diagonal && !discretize
+            for margin in (0.0, 4.0)
+                model = ToQUBO.Optimizer{Float64}()
+                (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
+                quad_term = MOI.ScalarQuadraticTerm(σ * variants[choice][1], x, y)
+                affine_term = MOI.ScalarAffineTerm(σ * variants[choice][2], y)
+                f = MOI.ScalarQuadraticFunction([quad_term], [affine_term], 0.0)
+                rhs = σ * (limit + margin)
+                s_int = σ > 0 ? MOI.Interval(-2.0^60, rhs) : MOI.Interval(rhs, 2.0^60)
+                ci_int = MOI.ConstraintIndex{typeof(f),typeof(s_int)}(1)
+                MOI.set(model, Attributes.Discretize(), discretize)
+                MOI.set(model, Attributes.Warnings(), false)
+                ToQUBO.Compiler.variables!(model, arch)
+                if iszero(margin)
+                    @test_throws ToQUBO.Compiler.CompilationError ToQUBO.Compiler.constraint(
+                        model, ci_int, f, s_int, arch,
+                    )
+                    @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+                    @test occursin(
+                        "Quadratic inequality redundancy",
+                        MOI.get(model, MOI.RawStatusString()),
+                    )
+                else
+                    @test isnothing(
+                        ToQUBO.Compiler.constraint(model, ci_int, f, s_int, arch),
+                    )
+                end
+
+                bridged = MOI.Bridges.Constraint.SplitInterval{Float64}(ToQUBO.Optimizer{Float64}())
+                (bx, by), _ = MOI.add_constrained_variables(bridged, fill(MOI.ZeroOne(), 2))
+                bf = MOI.ScalarQuadraticFunction(
+                    [MOI.ScalarQuadraticTerm(σ * variants[choice][1], bx, by)],
+                    [MOI.ScalarAffineTerm(σ * variants[choice][2], by)],
+                    0.0,
+                )
+                MOI.add_constraint(bridged, bf, s_int)
+                bobj = MOI.ScalarAffineFunction(
+                    [MOI.ScalarAffineTerm(-1.0, bx), MOI.ScalarAffineTerm(-1.0, by)],
+                    0.0,
+                )
+                MOI.set(bridged, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+                MOI.set(bridged, MOI.ObjectiveFunction{typeof(bobj)}(), bobj)
+                MOI.set(bridged, Attributes.Discretize(), discretize)
+                MOI.set(bridged, Attributes.Warnings(), false)
+                if iszero(margin)
+                    @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(bridged)
+                    @test MOI.get(bridged, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+                    @test occursin(
+                        "Quadratic inequality redundancy",
+                        MOI.get(bridged, MOI.RawStatusString()),
+                    )
+                else
+                    MOI.optimize!(bridged)
+                    @test MOI.get(bridged, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]["certified"] === true
+                end
+            end
+        end
+    end
+
+    # Vacuous infinite bounds and benign encoded integer rows continue to compile and omit.
+    @testset "Vacuous infinite bounds and encoded integer control" begin
+        for set in (MOI.LessThan(Inf), MOI.GreaterThan(-Inf))
+            model = ToQUBO.Optimizer{Float64}()
+            (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
+            f = MOI.ScalarQuadraticFunction(
+                [MOI.ScalarQuadraticTerm(1.0, x, y)],
+                [MOI.ScalarAffineTerm(limit, y)],
+                0.0,
+            )
+            ci = MOI.add_constraint(model, f, set)
+            obj = MOI.ScalarAffineFunction(
+                [MOI.ScalarAffineTerm(-1.0, x), MOI.ScalarAffineTerm(-1.0, y)],
+                0.0,
+            )
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(model, MOI.ObjectiveFunction{typeof(obj)}(), obj)
+            MOI.set(model, Attributes.Discretize(), false)
+            MOI.set(model, Attributes.Warnings(), false)
+            MOI.optimize!(model)
+            @test isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+        end
+
+        # Vacuous lower endpoint on compiler-direct MOI.Interval(-Inf, limit + 4.0)
+        let
+            model = ToQUBO.Optimizer{Float64}()
+            (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
+            f = MOI.ScalarQuadraticFunction(
+                [MOI.ScalarQuadraticTerm(1.0, x, y)],
+                [MOI.ScalarAffineTerm(limit, y)],
+                0.0,
+            )
+            s_inf = MOI.Interval(-Inf, limit + 4.0)
+            ci_inf = MOI.ConstraintIndex{typeof(f),typeof(s_inf)}(1)
+            MOI.set(model, Attributes.Discretize(), false)
+            MOI.set(model, Attributes.Warnings(), false)
+            ToQUBO.Compiler.variables!(model, arch)
+            @test isnothing(ToQUBO.Compiler.constraint(model, ci_inf, f, s_inf, arch))
+        end
+
+        # Encoded non-binary integer variable with a genuinely redundant quadratic bound.
+        model = ToQUBO.Optimizer{Float64}()
+        x = MOI.add_variable(model)
+        y, _ = MOI.add_constrained_variable(model, MOI.ZeroOne())
+        MOI.add_constraint(model, x, MOI.Integer())
+        MOI.add_constraint(model, x, MOI.Interval(0.0, 3.0))
+        f = MOI.ScalarQuadraticFunction([MOI.ScalarQuadraticTerm(1.0, x, y)], MOI.ScalarAffineTerm{Float64}[], 0.0)
+        ci = MOI.add_constraint(model, f, MOI.LessThan(10.0))
+        obj = MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(-1.0, x), MOI.ScalarAffineTerm(-1.0, y)], 0.0)
+        MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+        MOI.set(model, MOI.ObjectiveFunction{typeof(obj)}(), obj)
+        MOI.set(model, Attributes.Warnings(), false)
+        MOI.optimize!(model)
+        @test isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+        @test MOI.get(model, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]["certified"] === true
+    end
+
+    # Custom architecture and non-direct feasibility context bypass the guard.
+    @testset "Guard bypass for custom architecture and non-direct context" begin
+        model = ToQUBO.Optimizer{Float64}()
+        (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
+        f = MOI.ScalarQuadraticFunction(
+            [MOI.ScalarQuadraticTerm(1.0, x, y)],
+            [MOI.ScalarAffineTerm(limit, y)],
+            0.0,
+        )
+        s = MOI.LessThan(limit)
+        ci = MOI.add_constraint(model, f, s)
+        ToQUBO.Compiler.variables!(model, arch)
+        @test isnothing(
+            ToQUBO.Compiler._verify_native_quadratic_redundancy!(
+                model,
+                ci,
+                f,
+                s,
+                _QuadraticGuardTestArchitecture(),
+                ToQUBO.Compiler._DIRECT_CONSTRAINT,
+            ),
+        )
+        @test isnothing(
+            ToQUBO.Compiler._verify_native_quadratic_redundancy!(
+                model,
+                ci,
+                f,
+                s,
+                arch,
+                ToQUBO.Compiler._IndicatorConstraintContext(),
+            ),
+        )
+    end
+
+    # Non-finite source coefficients with a finite bound exercise the exact-rational
+    # conversion failure diagnostic rather than silently omitting the row.
+    @testset "Unconvertible exact rational source diagnostic" begin
+        model = ToQUBO.Optimizer{Float64}()
+        (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
+        f = MOI.ScalarQuadraticFunction(
+            [MOI.ScalarQuadraticTerm(-Inf, x, y)],
+            MOI.ScalarAffineTerm{Float64}[],
+            0.0,
+        )
+        ci = MOI.add_constraint(model, f, MOI.LessThan(1.0))
+        obj = MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(-1.0, x)], 0.0)
+        MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+        MOI.set(model, MOI.ObjectiveFunction{typeof(obj)}(), obj)
+        MOI.set(model, Attributes.Discretize(), false)
+        MOI.set(model, Attributes.Warnings(), false)
+        err = try
+            MOI.optimize!(model)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ToQUBO.Compiler.CompilationError
+        @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+        @test occursin("Quadratic inequality redundancy", MOI.get(model, MOI.RawStatusString()))
+        msg = sprint(showerror, err)
+        @test occursin("quadratic inequality $(ci.value) in exact", msg)
+        @test occursin("could not be converted to exact rationals", msg)
+    end
+
+    return nothing
+end
+
 function test_compiler_constraints_feasibility_actions()
     model = ToQUBO.Virtual.Model{Float64}()
     arch  = ToQUBO.Compiler.GenericArchitecture()
@@ -1474,6 +1734,7 @@ function test_compiler_constraints()
         test_compiler_constraints_linear_penalty()
         test_compiler_constraints_linear_penalty_requires_hint()
         test_compiler_constraints_sign_definite_penalty()
+        test_compiler_quadratic_inequality_bound_rounding()
         test_compiler_constraints_quadratic_greater_than_always_feasible()
         test_compiler_constraints_feasibility_actions()
         test_compiler_affine_inequality_bound_rounding()

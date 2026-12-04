@@ -1133,6 +1133,48 @@ function constraint(
 end
 
 
+function _verify_native_quadratic_redundancy!(
+    model::Virtual.Model{T},
+    ci::CI,
+    f::SQF{T},
+    s::Union{LT{T},GT{T}},
+    arch::AbstractArchitecture,
+    context::_ConstraintFeasibilityContext,
+) where {T}
+    if arch isa GenericArchitecture && context isa _DirectConstraintContext
+        rhs = s isa LT{T} ? s.upper : s.lower
+        isfinite(rhs) || return nothing
+
+        # The rounded residual can hide a violation during parsing,
+        # discretization or summation. Prove redundancy from the source.
+        r_q = _parse_set_exact_rational(model, f, s)
+        if isnothing(r_q)
+            compilation_error!(
+                model,
+                "Cannot verify redundancy of quadratic inequality $(ci.value) in exact " *
+                "arithmetic because the source expression or encoded variable expansions " *
+                "could not be converted to exact rationals";
+                status = "Quadratic inequality redundancy could not be verified in exact arithmetic",
+            )
+        end
+
+        l_q, u_q = _pbf_bounds_rational(r_q)
+        verified = s isa LT{T} ? (u_q <= 0) : (l_q >= 0)
+        if !verified
+            bound_desc = s isa LT{T} ? "upper bound $(u_q) > 0" : "lower bound $(l_q) < 0"
+            compilation_error!(
+                model,
+                "Cannot verify redundancy of quadratic inequality $(ci.value) in exact " *
+                "arithmetic (conservative exact $(bound_desc)); the rounded bound may " *
+                "hide a source violation";
+                status = "Quadratic inequality redundancy could not be verified in exact arithmetic",
+            )
+        end
+    end
+
+    return nothing
+end
+
 @doc raw"""
     constraint(
         model::Virtual.Model{T},
@@ -1189,6 +1231,7 @@ function constraint(
     l, u = PBO.bounds(g)
 
     if u <= zero(T) # Always feasible
+        _verify_native_quadratic_redundancy!(model, ci, f, s, arch, context)
         if _handle_feasible_constraint(
             model,
             _constraint_message("Always-feasible", f, "<=", s.upper),
@@ -1311,6 +1354,7 @@ function constraint(
     l, u = PBO.bounds(g)
 
     if l >= zero(T) # Always feasible
+        _verify_native_quadratic_redundancy!(model, ci, f, s, arch, context)
         if _handle_feasible_constraint(
             model,
             _constraint_message("Always-feasible", f, ">=", s.lower),
