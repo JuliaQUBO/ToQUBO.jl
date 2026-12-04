@@ -55,7 +55,7 @@ than omitting a violating constraint or misreporting `MOI.INFEASIBLE`.
 
 For sign-definite linear-penalty shortcuts under `QuadraticPenalty`, the default
 architecture also checks that the emitted residual itself is exactly
-sign-definite (`_exact_pbf_bounds` for `Float16`, `Float32`, and `Float64`;
+sign-definite (exact dyadic bounds for `Float16`, `Float32`, and `Float64`;
 exact rational bounds for other types). If the emitted residual is not
 provably sign-definite—for example, on decimal ties such as `0.7 == 0.4x + 0.3y`
 or cancelled residuals such as `2^54 - 2^54 y - x y <= 0`—compilation declines

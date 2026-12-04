@@ -1898,10 +1898,68 @@ function test_compiler_exact_constraint_bound_guards()
             end
         end
 
-        # Decimal-tie controls (0.7 == 0.4x + 0.3y and SQF/SNF/GT mirrors):
-        # fl(0.4) + fl(0.3) == fl(0.7) in Float64 while exact fl(0.7) - fl(0.4) - fl(0.3) < 0.
-        # Compilation must decline the linear shortcut and compile cleanly without error.
+        # Decimal-tie controls (1.0 == 0.1x + 0.9y and SQF/SNF/GT mirrors, plus 0.7 == 0.4x + 0.3y):
+        # fl(1.0) - fl(0.1) - fl(0.9) == 0.0 in Float64 while exact 1 - fl(0.1) - fl(0.9) == -2^-55 < 0.
+        # Probe term order so PBO.bounds actually enters the l >= 0 / u <= 0 shortcut gate,
+        # confirm the shortcut is declined, and verify positive slack range on LT/GT ties.
         @testset "Decimal-tie sign-definite fallback controls" begin
+            variants = ((-0.1, -0.9), (-0.9, -0.1))
+
+            # SAF EQ: probe variant with PBO.bounds(g)[1] >= 0 and exact lower bound -2^-55.
+            let
+                choice = findfirst(variants) do (c1, c2)
+                    probe = ToQUBO.Virtual.Model{Float64}()
+                    (px, py), _ = MOI.add_constrained_variables(probe.source_model, fill(MOI.ZeroOne(), 2))
+                    ToQUBO.Compiler.variables!(probe, arch)
+                    pf = MOI.ScalarAffineFunction(
+                        [MOI.ScalarAffineTerm(c1, px), MOI.ScalarAffineTerm(c2, py)],
+                        0.0,
+                    )
+                    pg = ToQUBO.Compiler._parse(probe, pf, MOI.EqualTo(-1.0), arch)
+                    PBO.bounds(pg)[1] >= 0.0
+                end
+                @test !isnothing(choice)
+                c1, c2 = variants[choice]
+
+                probe = ToQUBO.Virtual.Model{Float64}()
+                (px, py), _ = MOI.add_constrained_variables(probe.source_model, fill(MOI.ZeroOne(), 2))
+                ToQUBO.Compiler.variables!(probe, arch)
+                pf = MOI.ScalarAffineFunction(
+                    [MOI.ScalarAffineTerm(c1, px), MOI.ScalarAffineTerm(c2, py)],
+                    0.0,
+                )
+                pg = ToQUBO.Compiler._parse(probe, pf, MOI.EqualTo(-1.0), arch)
+                pl, _ = PBO.bounds(pg)
+                @test pl >= 0.0
+                @test ToQUBO.Compiler._exact_pbf_bounds(pg)[1] === -2.0^-55
+                @test !ToQUBO.Compiler._can_use_nonnegative_shortcut(pl, pg, arch)
+
+                for discretize in (false, true)
+                    model = ToQUBO.Optimizer{Float64}()
+                    (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
+                    f = MOI.ScalarAffineFunction(
+                        [MOI.ScalarAffineTerm(c1, x), MOI.ScalarAffineTerm(c2, y)],
+                        0.0,
+                    )
+                    ci = MOI.add_constraint(model, f, MOI.EqualTo(-1.0))
+                    MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+                    MOI.set(
+                        model,
+                        MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                        MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, x)], 0.0),
+                    )
+                    MOI.set(model, Attributes.Discretize(), discretize)
+                    MOI.set(model, Attributes.Warnings(), false)
+                    MOI.optimize!(model)
+                    @test MOI.get(model, Attributes.CompilationStatus()) == MOI.LOCALLY_SOLVED
+                    if !discretize
+                        # Declined linear shortcut -> squared penalty has degree 2 (cross term x*y).
+                        @test PBO.degree(model.g[ci]) == 2
+                    end
+                end
+            end
+
+            # Additional decimal-tie control: 0.7 == 0.4x + 0.3y compiles cleanly in both modes.
             for discretize in (false, true)
                 model = ToQUBO.Optimizer{Float64}()
                 (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
@@ -1921,21 +1979,55 @@ function test_compiler_exact_constraint_bound_guards()
                 MOI.optimize!(model)
                 @test MOI.get(model, Attributes.CompilationStatus()) == MOI.LOCALLY_SOLVED
                 if !discretize
-                    # Declined linear shortcut -> squared penalty has degree 2 (cross term x*y).
                     @test PBO.degree(model.g[ci]) == 2
                 end
             end
 
-            # SQF LT and GT mirrors (-0.4*x*y - 0.3*y <= -0.7 and 0.4*x*y + 0.3*y >= 0.7)
+            # SQF LT and GT mirrors (-0.1*x*y - 0.9*y <= -1.0 and 0.1*x*y + 0.9*y >= 1.0)
             for σ in (1.0, -1.0)
+                s = σ > 0 ? MOI.LessThan(-1.0) : MOI.GreaterThan(1.0)
+                choice = findfirst(variants) do (c1, c2)
+                    probe = ToQUBO.Virtual.Model{Float64}()
+                    (px, py), _ = MOI.add_constrained_variables(probe.source_model, fill(MOI.ZeroOne(), 2))
+                    ToQUBO.Compiler.variables!(probe, arch)
+                    pf = MOI.ScalarQuadraticFunction(
+                        [MOI.ScalarQuadraticTerm(σ * c1, px, py)],
+                        [MOI.ScalarAffineTerm(σ * c2, py)],
+                        0.0,
+                    )
+                    pg = ToQUBO.Compiler._parse(probe, pf, s, arch)
+                    pl, pu = PBO.bounds(pg)
+                    σ > 0 ? (pl >= 0.0) : (pu <= 0.0)
+                end
+                @test !isnothing(choice)
+                c1, c2 = variants[choice]
+
+                probe = ToQUBO.Virtual.Model{Float64}()
+                (px, py), _ = MOI.add_constrained_variables(probe.source_model, fill(MOI.ZeroOne(), 2))
+                ToQUBO.Compiler.variables!(probe, arch)
+                pf = MOI.ScalarQuadraticFunction(
+                    [MOI.ScalarQuadraticTerm(σ * c1, px, py)],
+                    [MOI.ScalarAffineTerm(σ * c2, py)],
+                    0.0,
+                )
+                pg = ToQUBO.Compiler._parse(probe, pf, s, arch)
+                pl, pu = PBO.bounds(pg)
+                if σ > 0
+                    @test pl >= 0.0
+                    @test !ToQUBO.Compiler._can_use_nonnegative_shortcut(pl, pg, arch)
+                else
+                    @test pu <= 0.0
+                    @test !ToQUBO.Compiler._can_use_nonpositive_shortcut(pu, pg, arch)
+                end
+                @test ToQUBO.Compiler._exact_slack_upper_bound(pg, s) === 2.0^-55
+
                 model = ToQUBO.Optimizer{Float64}()
                 (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
                 f = MOI.ScalarQuadraticFunction(
-                    [MOI.ScalarQuadraticTerm(-0.4 * σ, x, y)],
-                    [MOI.ScalarAffineTerm(-0.3 * σ, y)],
+                    [MOI.ScalarQuadraticTerm(σ * c1, x, y)],
+                    [MOI.ScalarAffineTerm(σ * c2, y)],
                     0.0,
                 )
-                s = σ > 0 ? MOI.LessThan(-0.7) : MOI.GreaterThan(0.7)
                 ci = MOI.add_constraint(model, f, s)
                 MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
                 MOI.set(
@@ -1944,25 +2036,62 @@ function test_compiler_exact_constraint_bound_guards()
                     MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, x)], 0.0),
                 )
                 MOI.set(model, Attributes.Discretize(), false)
+                MOI.set(model, Attributes.SlackVariableEncodingBits(), ci, 2)
                 MOI.set(model, Attributes.Warnings(), false)
                 MOI.optimize!(model)
                 @test MOI.get(model, Attributes.CompilationStatus()) == MOI.LOCALLY_SOLVED
                 @test MOI.get(model, Attributes.Quadratize()) === true
                 @test !isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+                @test haskey(model.slack, ci)
+                @test PBO.bounds(MOI.get(model, Attributes.SlackVariableEncodingFunction(), ci))[2] > 0.0
             end
 
-            # SNF LT mirror (-0.4*x*y*z - 0.3*y <= -0.7)
+            # SNF LT mirror (-0.1*x*y*z - 0.9*y <= -1.0)
             let
+                s = MOI.LessThan(-1.0)
+                choice = findfirst(variants) do (c1, c2)
+                    probe = ToQUBO.Virtual.Model{Float64}()
+                    (px, py, pz), _ = MOI.add_constrained_variables(probe.source_model, fill(MOI.ZeroOne(), 3))
+                    ToQUBO.Compiler.variables!(probe, arch)
+                    pexpr = MOI.ScalarNonlinearFunction(
+                        :+,
+                        Any[
+                            MOI.ScalarNonlinearFunction(:*, Any[c1, px, py, pz]),
+                            MOI.ScalarNonlinearFunction(:*, Any[c2, py]),
+                        ],
+                    )
+                    pg = ToQUBO.Compiler._parse(probe, pexpr, s, arch)
+                    PBO.bounds(pg)[1] >= 0.0
+                end
+                @test !isnothing(choice)
+                c1, c2 = variants[choice]
+
+                probe = ToQUBO.Virtual.Model{Float64}()
+                (px, py, pz), _ = MOI.add_constrained_variables(probe.source_model, fill(MOI.ZeroOne(), 3))
+                ToQUBO.Compiler.variables!(probe, arch)
+                pexpr = MOI.ScalarNonlinearFunction(
+                    :+,
+                    Any[
+                        MOI.ScalarNonlinearFunction(:*, Any[c1, px, py, pz]),
+                        MOI.ScalarNonlinearFunction(:*, Any[c2, py]),
+                    ],
+                )
+                pg = ToQUBO.Compiler._parse(probe, pexpr, s, arch)
+                pl, _ = PBO.bounds(pg)
+                @test pl >= 0.0
+                @test !ToQUBO.Compiler._can_use_nonnegative_shortcut(pl, pg, arch)
+                @test ToQUBO.Compiler._exact_slack_upper_bound(pg, s) === 2.0^-55
+
                 model = ToQUBO.Optimizer{Float64}()
                 (x, y, z), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 3))
                 expr = MOI.ScalarNonlinearFunction(
                     :+,
                     Any[
-                        MOI.ScalarNonlinearFunction(:*, Any[-0.4, x, y, z]),
-                        MOI.ScalarNonlinearFunction(:*, Any[-0.3, y]),
+                        MOI.ScalarNonlinearFunction(:*, Any[c1, x, y, z]),
+                        MOI.ScalarNonlinearFunction(:*, Any[c2, y]),
                     ],
                 )
-                ci = MOI.add_constraint(model, expr, MOI.LessThan(-0.7))
+                ci = MOI.add_constraint(model, expr, s)
                 MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
                 MOI.set(
                     model,
@@ -1970,10 +2099,13 @@ function test_compiler_exact_constraint_bound_guards()
                     MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, x)], 0.0),
                 )
                 MOI.set(model, Attributes.Discretize(), false)
+                MOI.set(model, Attributes.SlackVariableEncodingBits(), ci, 2)
                 MOI.set(model, Attributes.Warnings(), false)
                 MOI.optimize!(model)
                 @test MOI.get(model, Attributes.CompilationStatus()) == MOI.LOCALLY_SOLVED
                 @test !isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+                @test haskey(model.slack, ci)
+                @test PBO.bounds(MOI.get(model, Attributes.SlackVariableEncodingFunction(), ci))[2] > 0.0
             end
         end
 
@@ -2324,7 +2456,9 @@ function test_compiler_exact_constraint_bound_guards()
                 @test MOI.get(model, Attributes.CompilationStatus()) == MOI.LOCALLY_SOLVED
                 # Declined linear shortcut -> squared penalty has degree 2, never raw linear g.
                 @test PBO.degree(model.g[ci]) == 2
-                @test MOI.get(model, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]["certified"] === false
+                sb = MOI.get(model, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]
+                @test sb["certified"] === false
+                @test occursin("rounded in floating-point arithmetic", sb["reason"])
 
                 # Same emitted-residual check on SQF LT: L + 1.0*w - L*y - x*y <= 0.
                 m_q = ToQUBO.Optimizer{Float64}()
@@ -2381,7 +2515,9 @@ function test_compiler_exact_constraint_bound_guards()
                 MOI.set(model, Attributes.Warnings(), false)
                 MOI.optimize!(model)
                 @test MOI.get(model, Attributes.CompilationStatus()) == MOI.LOCALLY_SOLVED
-                @test MOI.get(model, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]["certified"] === false
+                sb = MOI.get(model, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]
+                @test sb["certified"] === false
+                @test occursin("rounded in floating-point arithmetic", sb["reason"])
             end
 
             # Benign IgnoreFeasibleConstraints(false) on genuinely redundant 0 == 0 compiles.
