@@ -123,7 +123,8 @@ function test_compiler_stable_fractional_discretization()
                 (a, b) -> PBO.relaxedgcd(a, b; tol = T(1e-6)),
                 sort(vals),
             )
-            for perm in ((1, 2, 3), (3, 1, 2), (2, 3, 1))
+            all_perms = ((1, 2, 3), (1, 3, 2), (2, 1, 3), (2, 3, 1), (3, 1, 2), (3, 2, 1))
+            for perm in all_perms
                 g = PBO.PBF{VI,T}(x => vals[perm[1]], y => vals[perm[2]], z => vals[perm[3]])
                 ToQUBO.Compiler._discretize!(g; stable = true)
                 @test g[x] == round(vals[perm[1]] / eps_sorted; digits = 0)
@@ -131,13 +132,13 @@ function test_compiler_stable_fractional_discretization()
                 @test g[z] == round(vals[perm[3]] / eps_sorted; digits = 0)
             end
 
-            # Mixed-sign multi-term fractional residual reduces identically across key permutations.
+            # Mixed-sign multi-term fractional residual reduces identically across all 6 permutations.
             mixed_vals = T[T(-0.3), T(0.7), T(-0.1000004)]
             eps_mixed = foldl(
                 (a, b) -> PBO.relaxedgcd(a, b; tol = T(1e-6)),
                 sort(mixed_vals),
             )
-            for perm in ((1, 2, 3), (3, 1, 2), (2, 3, 1))
+            for perm in all_perms
                 gm = PBO.PBF{VI,T}(
                     x => mixed_vals[perm[1]],
                     y => mixed_vals[perm[2]],
