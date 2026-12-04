@@ -101,7 +101,7 @@ This report is a ToQUBO-generated reformulation benchmark. It is not a canonical
 
 ## Reformulation Metadata
 
-- Metadata schema version: 1
+- Metadata schema version: 2
 - Source variables: 101
 - Target variables: 3640
 - Auxiliary variables: 2000

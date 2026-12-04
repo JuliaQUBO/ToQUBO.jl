@@ -43,8 +43,13 @@ boundaries.
   and fall back from sign-definite linear-penalty shortcuts whenever the emitted
   residual is not provably sign-definite.
 - SOS1 one-hot/domain-wall zero-term selection, heuristic penalty scans,
-  conflicting-incumbent alias checks, and `reformulation_metadata` term
-  records use deterministic ordering independent of `Dict` hash slots.
+  conflicting-incumbent alias checks, `reformulation_metadata` (`schema_version = 2`
+  canonical defining-module `function_type`, `set_type`, and `julia_type`
+  strings and tied-ID constraint ordering), `PenaltyPolicyMetadata` type-named
+  reasons, and `FeasibilityResult` measurement ordering and canonical
+  `by_constraint_type`/`soft_by_constraint_type` keys are deterministic and
+  independent of `Dict` hash slots and `Main` imports for built-in type and
+  value-parameter structures.
 
 In default mode (`StableCompilation() == false`), the floating-point reductions
 and output orderings listed below can depend on dictionary iteration order
@@ -88,18 +93,20 @@ unless a separate opt-in attribute (such as
   `StableCompilation()` reductions listed above use deterministic
   `PseudoBooleanOptimization.varlt` order, but numeric results still depend on
   the active session's `BigFloat` precision (`setprecision`) and rounding mode.
-- *Reformulation metadata type strings (`function_type`, `set_type`):*
-  [`ToQUBO.reformulation_metadata`](@ref) formats `function_type` and
-  `set_type` with Julia's `string(F)` / `string(S)` to preserve the `0.8.x`
-  metadata schema. Those display strings can depend on both the module bindings
-  imported into `Main` in the active session and the Julia version's
-  type-printing rules (whereas internal compiler traversal uses canonical
-  module-qualified type names).
+- *Canonical type-name boundaries:* For built-in type and value-parameter
+  structures (types, unions, binders, varargs, enums, numbers, characters,
+  symbols, tuples), [`ToQUBO.reformulation_metadata`](@ref) (`schema_version = 2`),
+  `PenaltyPolicyMetadata` reasons, and `FeasibilityResult` constraint-type keys
+  use canonical defining-module paths independent of `Main` imports (as stable
+  as defining-module paths across package versions). Custom non-built-in value
+  parameters fall back to type-tagged `repr` (dependent on their `show`
+  method), and same-named `TypeVar` binders are not distinguished by identity.
+  Historical `v0.8.x` (`schema_version = 1`) artifacts used session-dependent
+  `string(T)` display names and remain readable as v1 dictionaries.
 - *JSON serialization:* `reformulation_metadata` returns standard Julia
   `Dict{String,Any}` objects. Serializing object keys in a deterministic
   (e.g. sorted) order is necessary but not sufficient for byte-identical JSON
-  across Julia versions; the type display strings and the serializer's float
-  formatting must also match.
+  across Julia versions; the serializer's float formatting must also match.
 - *Upstream MOI canonicalization and child optimizers:* Floating-point
   canonicalization performed by MOI/JuMP before a constraint reaches ToQUBO
   and stochastic/heuristic child QUBO samplers lie outside

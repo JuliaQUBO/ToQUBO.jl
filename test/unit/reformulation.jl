@@ -79,8 +79,9 @@ function test_domain_wall_projection_accuracy()
         bits = ones(Int, length(targets))
         metadata = ToQUBO.reformulation_metadata(model)
         entry = only(entry for entry in metadata["original_variables"] if entry["id"] == x.value)
-        @test metadata["schema_version"] == 1
+        @test metadata["schema_version"] == 2
         @test entry["encoding"]["type"] == "DomainWall"
+        @test entry["encoding"]["julia_type"] == "ToQUBO.Encoding.DomainWall{Core.Float64}"
         terms = entry["expansion_terms"]
         @test Dict(Tuple(term["variables"]) => term["coefficient"] for term in terms) ==
               Dict(() => -large, (prefix + 1,) => large, (prefix + 2,) => 1.0)
@@ -171,7 +172,7 @@ function test_reformulation_metadata()
         metadata = ToQUBO.reformulation_metadata(model)
 
         @test _json_compatible(metadata)
-        @test metadata["schema_version"] == 1
+        @test metadata["schema_version"] == 2
         @test metadata["source"]["variable_order"] == [x.value, y.value]
         @test metadata["target"]["num_variables"] ==
               MOI.get(model.target_model, MOI.NumberOfVariables())
@@ -245,6 +246,420 @@ function test_reformulation_metadata()
         @testset "Source projection accuracy" begin
             test_domain_wall_projection_accuracy()
             test_expansion_evaluation_arithmetic()
+        end
+
+        @testset "Canonical schema v2 and Main-import invariance" begin
+            test_reformulation_canonical_schema_v2()
+        end
+    end
+
+    return nothing
+end
+
+function test_reformulation_canonical_schema_v2()
+    # 1. Golden canonical type strings & exact alignment with Compiler._traversal_key.
+    @testset "Golden canonical strings and compiler-order alignment" begin
+        @test ToQUBO.Compiler._canonical_type_name(MOI.ScalarAffineFunction{Float64}) ==
+              "MathOptInterface.ScalarAffineFunction{Core.Float64}"
+        @test ToQUBO.Compiler._canonical_type_name(MOI.LessThan{Float64}) ==
+              "MathOptInterface.LessThan{Core.Float64}"
+        @test ToQUBO.Compiler._canonical_type_name(MOI.VariableIndex) ==
+              "MathOptInterface.VariableIndex"
+        @test ToQUBO.Compiler._canonical_type_name(MOI.ZeroOne) ==
+              "MathOptInterface.ZeroOne"
+        @test ToQUBO.Compiler._canonical_type_name(
+            MOI.Indicator{MOI.ACTIVATE_ON_ONE,MOI.LessThan{Float64}},
+        ) ==
+              "MathOptInterface.Indicator{MathOptInterface.ActivationCondition(1),MathOptInterface.LessThan{Core.Float64}}"
+        @test ToQUBO.Compiler._canonical_type_name(
+            MOI.Indicator{MOI.ACTIVATE_ON_ZERO,MOI.LessThan{Float64}},
+        ) ==
+              "MathOptInterface.Indicator{MathOptInterface.ActivationCondition(0),MathOptInterface.LessThan{Core.Float64}}"
+        @test ToQUBO._type_path(Encoding.Binary()) == "ToQUBO.Encoding.Binary{Core.Float64}"
+        @test ToQUBO._type_path(Encoding.Mirror()) == "ToQUBO.Encoding.Mirror{Core.Float64}"
+        @test ToQUBO._type_path(Attributes.QuadraticPenalty()) ==
+              "ToQUBO.Attributes.QuadraticPenalty"
+        @test ToQUBO._type_path(Attributes.UnbalancedPenalty(1.0, 2.0)) ==
+              "ToQUBO.Attributes.UnbalancedPenalty{Core.Float64}"
+        @test ToQUBO._type_path(Attributes.AugmentedLagrangianPenalty(1.0, 2.0)) ==
+              "ToQUBO.Attributes.AugmentedLagrangianPenalty{Core.Float64}"
+
+        model, x, y, c = _reformulation_test_model()
+        metadata = ToQUBO.reformulation_metadata(model)
+        @test metadata["schema_version"] == 2
+
+        # Collect every source constraint index and verify _constraint_sort_key matches _traversal_key.
+        all_cis = MOI.ConstraintIndex[]
+        for (F, S) in MOI.get(model.source_model, MOI.ListOfConstraintTypesPresent())
+            for ci in MOI.get(model.source_model, MOI.ListOfConstraintIndices{F,S}())
+                push!(all_cis, ci)
+                @test ToQUBO._constraint_sort_key(ci) == ToQUBO.Compiler._traversal_key(ci)
+            end
+        end
+        sort!(all_cis; by = ToQUBO.Compiler._traversal_key)
+        expected_source_refs = [ToQUBO._constraint_ref(ci) for ci in all_cis]
+        @test metadata["source"]["constraints"] == expected_source_refs
+
+        # Confirm tied ID == 1 constraints follow canonical defining-module order
+        # (ScalarAffineFunction before VariableIndex).
+        id1_refs = filter(ref -> ref["id"] == 1, metadata["source"]["constraints"])
+        @test length(id1_refs) >= 2
+        @test [ref["function_type"] for ref in id1_refs] ==
+              sort([ref["function_type"] for ref in id1_refs])
+
+        # Ref consistency across source.constraints, auxiliary owners, slack_variables,
+        # constraint_encodings, and applied_penalties.
+        expected_c_ref = Dict{String,Any}(
+            "id" => c.value,
+            "function_type" => "MathOptInterface.ScalarAffineFunction{Core.Float64}",
+            "set_type" => "MathOptInterface.LessThan{Core.Float64}",
+        )
+        @test expected_c_ref in metadata["source"]["constraints"]
+        @test only(metadata["constraint_encodings"])["constraint"] == expected_c_ref
+        @test only(metadata["slack_variables"])["constraint"] == expected_c_ref
+        @test only(metadata["applied_penalties"]["constraints"])["constraint"] == expected_c_ref
+        @test isempty(metadata["applied_penalties"]["slack_variables"])
+
+        # Also verify applied_penalties["slack_variables"] ref when slack encoding carries a penalty.
+        let
+            smodel = ToQUBO.Optimizer{Float64}()
+            (sx, sy, sz), _ = MOI.add_constrained_variables(smodel, fill(MOI.ZeroOne(), 3))
+            sf = MOI.ScalarAffineFunction(
+                [
+                    MOI.ScalarAffineTerm(1.0, sx),
+                    MOI.ScalarAffineTerm(1.0, sy),
+                    MOI.ScalarAffineTerm(1.0, sz),
+                ],
+                0.0,
+            )
+            sc = MOI.add_constraint(smodel, sf, MOI.LessThan(2.0))
+            MOI.set(smodel, Attributes.SlackVariableEncodingMethod(), sc, Encoding.OneHot())
+            MOI.set(smodel, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(smodel, MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(), sf)
+            MOI.optimize!(smodel)
+            smeta = ToQUBO.reformulation_metadata(smodel)
+            @test only(smeta["applied_penalties"]["slack_variables"])["constraint"] ==
+                  Dict{String,Any}(
+                      "id" => sc.value,
+                      "function_type" => "MathOptInterface.ScalarAffineFunction{Core.Float64}",
+                      "set_type" => "MathOptInterface.LessThan{Core.Float64}",
+                  )
+        end
+        aux_constraint_owners = [
+            entry["owner"]["constraint"]
+            for entry in metadata["auxiliary_variables"]
+            if entry["owner"] !== nothing && entry["owner"]["type"] == "constraint"
+        ]
+        @test !isempty(aux_constraint_owners)
+        @test all(==(expected_c_ref), aux_constraint_owners)
+
+        # Encoding & penalty-method julia_type golden checks.
+        x_entry = only(e for e in metadata["original_variables"] if e["id"] == x.value)
+        y_entry = only(e for e in metadata["original_variables"] if e["id"] == y.value)
+        @test x_entry["encoding"]["julia_type"] == "ToQUBO.Encoding.Binary{Core.Float64}"
+        @test y_entry["encoding"]["julia_type"] == "ToQUBO.Encoding.Mirror{Core.Float64}"
+        @test only(metadata["constraint_encodings"])["method"]["julia_type"] ==
+              "ToQUBO.Attributes.QuadraticPenalty"
+
+        # Round-trip through QUBOTools.backend preserves schema v2 and canonical strings.
+        backend = QUBOTools.backend(model; full_metadata = true)
+        rt = ToQUBO.reformulation_metadata(backend)
+        @test rt["schema_version"] == 2
+        @test rt["source"]["constraints"] == expected_source_refs
+        @test only(rt["constraint_encodings"])["constraint"] == expected_c_ref
+    end
+
+    # 2. Genuine frozen schema v1 backward-compatibility reader test.
+    @testset "Schema v1 reader compatibility" begin
+        v1_fixture = Dict{String,Any}(
+            "schema_version" => 1,
+            "package" => Dict{String,Any}("name" => "ToQUBO", "version" => "0.8.3"),
+            "source" => Dict{String,Any}(
+                "num_variables" => 2,
+                "variable_order" => [1, 2],
+                "constraints" => [
+                    Dict{String,Any}(
+                        "id" => 1,
+                        "function_type" => "ScalarAffineFunction{Float64}",
+                        "set_type" => "LessThan{Float64}",
+                    ),
+                ],
+            ),
+            "target" => Dict{String,Any}(
+                "num_variables" => 3,
+                "variable_order" => [1, 2, 3],
+                "sense" => "min",
+                "scale" => 1.0,
+                "offset" => 0.0,
+            ),
+            "original_variables" => [
+                Dict{String,Any}(
+                    "id" => 1,
+                    "name" => "x",
+                    "encoded" => true,
+                    "target_variables" => [1, 2],
+                    "encoding" => Dict{String,Any}(
+                        "type" => "Binary",
+                        "julia_type" => "Binary",
+                    ),
+                    "expansion_variables" => [1, 2],
+                    "expansion_terms" => [
+                        Dict{String,Any}("variables" => [1], "coefficient" => 1.0),
+                        Dict{String,Any}("variables" => [2], "coefficient" => 2.0),
+                    ],
+                    "penalty" => nothing,
+                    "penalty_terms" => nothing,
+                ),
+                Dict{String,Any}(
+                    "id" => 2,
+                    "name" => "y",
+                    "encoded" => true,
+                    "target_variables" => [3],
+                    "encoding" => Dict{String,Any}(
+                        "type" => "Mirror",
+                        "julia_type" => "Mirror",
+                    ),
+                    "expansion_variables" => [3],
+                    "expansion_terms" => [
+                        Dict{String,Any}("variables" => [3], "coefficient" => 1.0),
+                    ],
+                    "penalty" => nothing,
+                    "penalty_terms" => nothing,
+                ),
+            ],
+            "target_variables" => [
+                Dict{String,Any}("id" => 1, "role" => "source", "owner" => Dict{String,Any}("type" => "source_variable", "id" => 1), "encoding" => nothing),
+                Dict{String,Any}("id" => 2, "role" => "source", "owner" => Dict{String,Any}("type" => "source_variable", "id" => 1), "encoding" => nothing),
+                Dict{String,Any}("id" => 3, "role" => "source", "owner" => Dict{String,Any}("type" => "source_variable", "id" => 2), "encoding" => nothing),
+                Dict{String,Any}("id" => 4, "role" => "constraint", "owner" => Dict{String,Any}("type" => "constraint", "constraint" => Dict{String,Any}("id" => 1, "function_type" => "ScalarAffineFunction{Float64}", "set_type" => "LessThan{Float64}")), "encoding" => nothing),
+            ],
+            "auxiliary_variables" => [
+                Dict{String,Any}("id" => 4, "role" => "constraint"),
+            ],
+        )
+
+        wrapped = Dict{String,Any}(
+            "toqubo" => Dict{String,Any}("reformulation" => deepcopy(v1_fixture)),
+        )
+        qt_model = QUBOTools.Model{Int,Float64,Int}(
+            Set([1, 2, 3]),
+            Dict{Int,Float64}(1 => 1.0),
+            Dict{Tuple{Int,Int},Float64}();
+            metadata = deepcopy(wrapped),
+        )
+
+        state = [1, 1, 1]
+        for container in (v1_fixture, wrapped, qt_model)
+            md = ToQUBO.reformulation_metadata(container)
+            # Stored schema_version and legacy strings are preserved without relabeling.
+            @test md["schema_version"] == 1
+            @test only(md["source"]["constraints"])["function_type"] == "ScalarAffineFunction{Float64}"
+            @test first(md["original_variables"])["encoding"]["julia_type"] == "Binary"
+            @test ToQUBO.original_variables(container) == [1, 2]
+            @test ToQUBO.auxiliary_variables(container) == [4]
+            @test ToQUBO.project_original_state(container, state) == Dict(1 => 3.0, 2 => 1.0)
+        end
+    end
+
+    # 3. Two-process Main-import invariance test covering full reformulation_metadata,
+    #    tied-ID ordering, Indicator enum, parameterized penalty method, rejected incumbent
+    #    penalty_policy reason, and FeasibilityResult / violations.
+    @testset "Subprocess Main-import invariance" begin
+        worker_script = raw"""
+        import ToQUBO
+        import QUBODrivers
+        const MOI = ToQUBO.MOI
+        const Attributes = ToQUBO.Attributes
+        const Encoding = ToQUBO.Encoding
+
+        mode = only(ARGS)
+        @assert !isdefined(Main, :ScalarAffineFunction) && !isdefined(Main, :LessThan)
+        if mode == "imported"
+            import ToQUBO.MOI:
+                ScalarAffineFunction, LessThan, GreaterThan, ZeroOne, Indicator, ACTIVATE_ON_ONE
+            import ToQUBO.Encoding: Binary, Mirror
+            import ToQUBO.Attributes: QuadraticPenalty, UnbalancedPenalty
+            @assert Main.ScalarAffineFunction === MOI.ScalarAffineFunction
+            @assert Main.LessThan === MOI.LessThan
+            @assert Main.Binary === Encoding.Binary
+            @assert Main.QuadraticPenalty === Attributes.QuadraticPenalty
+            # Verify Julia display strings actually changed in this process.
+            @assert string(MOI.ScalarAffineFunction{Float64}) == "ScalarAffineFunction{Float64}"
+            @assert string(typeof(Encoding.Binary())) == "Binary{Float64}"
+            @assert string(typeof(Attributes.UnbalancedPenalty(1.0, 2.0))) == "UnbalancedPenalty{Float64}"
+        else
+            @assert mode == "plain"
+        end
+
+        function canonical_json(io::IO, x)
+            if x === nothing
+                print(io, "null")
+            elseif x isa Bool
+                print(io, x ? "true" : "false")
+            elseif x isa Integer
+                print(io, x)
+            elseif x isa AbstractFloat
+                print(io, repr(Float64(x)))
+            elseif x isa AbstractString
+                print(io, repr(String(x)))
+            elseif x isa AbstractVector
+                print(io, "[")
+                for (i, v) in enumerate(x)
+                    i > 1 && print(io, ",")
+                    canonical_json(io, v)
+                end
+                print(io, "]")
+            elseif x isa AbstractDict
+                print(io, "{")
+                for (i, k) in enumerate(sort!(collect(keys(x)); by = string))
+                    i > 1 && print(io, ",")
+                    print(io, repr(string(k)), ":")
+                    canonical_json(io, x[k])
+                end
+                print(io, "}")
+            else
+                error("Unsupported JSON value: $(typeof(x))")
+            end
+        end
+
+        model = ToQUBO.Optimizer{Float64}(QUBODrivers.ExactSampler.Optimizer)
+        x = MOI.add_variable(model)
+        MOI.add_constraint(model, x, MOI.Integer())
+        MOI.add_constraint(model, x, MOI.Interval(0.0, 1.0))
+        y, _ = MOI.add_constrained_variable(model, MOI.ZeroOne())
+        a, _ = MOI.add_constrained_variable(model, MOI.ZeroOne())
+
+        # Hard affine LessThan (shares id=1 with VariableIndex-in-ZeroOne).
+        f_lt = MOI.ScalarAffineFunction(
+            [MOI.ScalarAffineTerm(1.0, x), MOI.ScalarAffineTerm(1.0, y)],
+            0.0,
+        )
+        c_lt = MOI.add_constraint(model, f_lt, MOI.LessThan(1.0))
+        MOI.set(model, Attributes.ConstraintEncodingMethod(), c_lt, Attributes.UnbalancedPenalty(1.0, 2.0))
+        MOI.set(model, Attributes.ConstraintEncodingPenaltyHint(), c_lt, 1.0)
+
+        # Soft affine GreaterThan (violated at x=0, y=0) to test soft_by_constraint_type.
+        f_gt = MOI.ScalarAffineFunction(
+            [MOI.ScalarAffineTerm(1.0, x), MOI.ScalarAffineTerm(1.0, y)],
+            0.0,
+        )
+        c_gt = MOI.add_constraint(model, f_gt, MOI.GreaterThan(2.0))
+        MOI.set(model, Attributes.SoftConstraint(), c_gt, true)
+        MOI.set(model, Attributes.ConstraintEncodingPenaltyHint(), c_gt, 0.1)
+
+        # Indicator constraint with Base.Enum ACTIVATE_ON_ONE.
+        f_ind = MOI.VectorAffineFunction(
+            [
+                MOI.VectorAffineTerm(1, MOI.ScalarAffineTerm(1.0, a)),
+                MOI.VectorAffineTerm(2, MOI.ScalarAffineTerm(1.0, y)),
+            ],
+            [0.0, 0.0],
+        )
+        c_ind = MOI.add_constraint(
+            model,
+            f_ind,
+            MOI.Indicator{MOI.ACTIVATE_ON_ONE}(MOI.LessThan(0.0)),
+        )
+
+        # Infeasible PenaltyIncumbent to populate penalty_policy["incumbent"]["reason"].
+        MOI.set(model, Attributes.VariablePenaltyIncumbent(), x, 1.0)
+        MOI.set(model, Attributes.VariablePenaltyIncumbent(), y, 1.0)
+        MOI.set(model, Attributes.VariablePenaltyIncumbent(), a, 0.0)
+
+        MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+        MOI.set(model, MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(), f_lt)
+        MOI.set(model, Attributes.StableCompilation(), true)
+        MOI.set(model, Attributes.Warnings(), false)
+        MOI.optimize!(model)
+
+        metadata = ToQUBO.reformulation_metadata(model)
+        report = ToQUBO.feasibility_report(model)
+        r1 = first(report.results)
+        viols = ToQUBO.violations(model; result = r1.result)
+
+        payload = Dict{String,Any}(
+            "metadata" => metadata,
+            "feasibility" => Dict{String,Any}(
+                "feasible" => r1.feasible,
+                "violation_count" => r1.violation_count,
+                "max_violation" => r1.max_violation,
+                "total_violation" => r1.total_violation,
+                "soft_violation_count" => r1.soft_violation_count,
+                "soft_max_violation" => r1.soft_max_violation,
+                "soft_total_violation" => r1.soft_total_violation,
+                "by_constraint_type" => Dict{String,Any}(
+                    k => Dict{String,Any}(
+                        "count" => v.count,
+                        "violation_count" => v.violation_count,
+                        "max_violation" => v.max_violation,
+                        "total_violation" => v.total_violation,
+                    ) for (k, v) in r1.by_constraint_type
+                ),
+                "soft_by_constraint_type" => Dict{String,Any}(
+                    k => Dict{String,Any}(
+                        "count" => v.count,
+                        "violation_count" => v.violation_count,
+                        "max_violation" => v.max_violation,
+                        "total_violation" => v.total_violation,
+                    ) for (k, v) in r1.soft_by_constraint_type
+                ),
+                "violations" => [
+                    Dict{String,Any}(
+                        "id" => v.constraint.value,
+                        "function_type" => ToQUBO.Compiler._canonical_type_name(v.function_type),
+                        "set_type" => ToQUBO.Compiler._canonical_type_name(v.set_type),
+                        "soft" => v.soft,
+                        "violation" => v.violation,
+                    ) for v in viols
+                ],
+            ),
+        )
+
+        # Spot-check expected canonical strings in both processes.
+        @assert metadata["schema_version"] == 2
+        @assert occursin(
+            "MathOptInterface.ScalarAffineFunction{Core.Float64} in MathOptInterface.LessThan{Core.Float64}",
+            metadata["penalty_policy"]["incumbent"]["reason"],
+        )
+        @assert any(
+            ref ->
+                ref["set_type"] ==
+                "MathOptInterface.Indicator{MathOptInterface.ActivationCondition(1),MathOptInterface.LessThan{Core.Float64}}",
+            metadata["source"]["constraints"],
+        )
+        @assert any(
+            e ->
+                e["method"]["julia_type"] ==
+                "ToQUBO.Attributes.UnbalancedPenalty{Core.Float64}",
+            metadata["constraint_encodings"],
+        )
+        @assert haskey(
+            r1.by_constraint_type,
+            "MathOptInterface.ScalarAffineFunction{Core.Float64} in MathOptInterface.LessThan{Core.Float64}",
+        )
+        @assert haskey(
+            r1.soft_by_constraint_type,
+            "MathOptInterface.ScalarAffineFunction{Core.Float64} in MathOptInterface.GreaterThan{Core.Float64}",
+        )
+
+        buf = IOBuffer()
+        canonical_json(buf, payload)
+        print(String(take!(buf)))
+        """
+
+        mktempdir() do tmpdir
+            script_path = joinpath(tmpdir, "main_import_worker.jl")
+            write(script_path, worker_script)
+            path_sep = Sys.iswindows() ? ";" : ":"
+            base_cmd = `$(Base.julia_cmd()) --startup-file=no --history-file=no --threads=1 $script_path`
+            env = Dict(
+                "JULIA_LOAD_PATH" => join(Base.LOAD_PATH, path_sep),
+                "JULIA_PROJECT" => Base.active_project(),
+            )
+            plain_out = read(addenv(`$base_cmd plain`, env), String)
+            imported_out = read(addenv(`$base_cmd imported`, env), String)
+            @test !isempty(plain_out)
+            @test plain_out == imported_out
         end
     end
 

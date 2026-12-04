@@ -63,7 +63,10 @@ Summary of source-constraint feasibility for one sampled result.
 `by_constraint_type` summarize hard source constraints (`soft == false`).
 `soft_violation_count`, `soft_max_violation`, `soft_total_violation`, and
 `soft_by_constraint_type` summarize constraints marked with
-[`Attributes.SoftConstraint`](@ref).
+[`Attributes.SoftConstraint`](@ref). Dictionary keys in `by_constraint_type`
+and `soft_by_constraint_type` use canonical defining-module type names
+(`"<canonical function type> in <canonical set type>"`) independent of `Main`
+imports.
 """
 struct FeasibilityResult
     result::Int
@@ -363,11 +366,7 @@ function _constraint_measurements(model::Virtual.Model, result::Int)
 
     sort!(
         measurements;
-        by = measurement -> (
-            measurement.constraint.value,
-            string(measurement.function_type),
-            string(measurement.set_type),
-        ),
+        by = measurement -> Compiler._traversal_key(measurement.constraint),
     )
 
     return measurements
@@ -403,7 +402,7 @@ function _feasibility_result(model::Virtual.Model, result::Int, atol::Float64)
 end
 
 function _constraint_type_label(measurement::ConstraintViolation)
-    return "$(measurement.function_type) in $(measurement.set_type)"
+    return "$(Compiler._canonical_type_name(measurement.function_type)) in $(Compiler._canonical_type_name(measurement.set_type))"
 end
 
 function _summarize_by_constraint_type(measurements, atol::Float64)

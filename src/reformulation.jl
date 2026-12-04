@@ -1,16 +1,24 @@
 const _TOQUBO_METADATA_KEY = "toqubo"
 const _REFORMULATION_METADATA_KEY = "reformulation"
-const _REFORMULATION_SCHEMA_VERSION = 1
+const _REFORMULATION_SCHEMA_VERSION = 2
 
 @doc raw"""
     reformulation_metadata(model_or_metadata)
 
-Return JSON-compatible ToQUBO reformulation metadata. For a live
-`ToQUBO.Optimizer`, the metadata is generated from the compiled virtual model.
-For a `QUBOTools.AbstractModel` or a metadata dictionary, the metadata is read
-from `metadata["toqubo"]["reformulation"]`. `QUBOTools.backend` skips this full
-metadata payload by default; call `QUBOTools.backend(model; full_metadata = true)`
+Return JSON-compatible ToQUBO reformulation metadata (schema version `2`). For a
+live `ToQUBO.Optimizer`, the metadata is generated from the compiled virtual
+model. For a `QUBOTools.AbstractModel` or a metadata dictionary, the metadata is
+read from `metadata["toqubo"]["reformulation"]`. `QUBOTools.backend` skips this
+full metadata payload by default; call `QUBOTools.backend(model; full_metadata = true)`
 when a returned QUBOTools model needs embedded reformulation metadata.
+
+Schema version `2` formats `function_type`, `set_type`, and `julia_type` with
+canonical defining-module names (independent of `Main` imports for built-in type
+and value-parameter structures) and orders tied constraint IDs identically to
+internal compiler traversal. Existing serialized `schema_version == 1` metadata
+dictionaries remain readable by `reformulation_metadata`, `original_variables`,
+`auxiliary_variables`, and `project_original_state` without altering their
+stored version or type strings.
 
 The `applied_penalties` section is a convenience view. Its entries duplicate
 the applied penalty coefficients also attached to the corresponding variable,
@@ -66,7 +74,7 @@ function _type_name(x)
 end
 
 function _type_path(x)
-    return string(typeof(x))
+    return Compiler._canonical_type_name(typeof(x))
 end
 
 function _sense_metadata(sense::MOI.OptimizationSense)
@@ -84,8 +92,8 @@ end
 function _constraint_ref(ci::MOI.ConstraintIndex{F,S}) where {F,S}
     return Dict{String,Any}(
         "id" => ci.value,
-        "function_type" => string(F),
-        "set_type" => string(S),
+        "function_type" => Compiler._canonical_type_name(F),
+        "set_type" => Compiler._canonical_type_name(S),
     )
 end
 
@@ -274,9 +282,7 @@ function _auxiliary_variable_entries(target_variables)
 end
 
 function _constraint_sort_key(ci::MOI.ConstraintIndex)
-    ref = _constraint_ref(ci)
-
-    return (ref["id"], ref["function_type"], ref["set_type"])
+    return Compiler._traversal_key(ci)
 end
 
 function _slack_variable_entries(model::Virtual.Model)

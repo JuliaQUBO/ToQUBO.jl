@@ -212,13 +212,7 @@ function build_fixture(bits::Integer)
 end
 
 function _constraint_descriptor(constraint)
-    object = JuMP.constraint_object(constraint)
-
-    return Dict{String,Any}(
-        "function_type" => string(typeof(JuMP.moi_function(object.func))),
-        "set_type" => string(typeof(object.set)),
-        "id" => JuMP.index(constraint).value,
-    )
+    return ToQUBO._constraint_ref(JuMP.index(constraint))
 end
 
 function _entry_for_constraint(entries, constraint)

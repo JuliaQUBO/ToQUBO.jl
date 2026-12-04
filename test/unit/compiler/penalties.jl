@@ -409,9 +409,9 @@ function test_compiler_applied_penalty_metadata()
     @test metadata["applied_penalties"]["constraints"] == [
         Dict{String,Any}(
             "constraint" => Dict{String,Any}(
-                "function_type" => "MathOptInterface.ScalarAffineFunction{Float64}",
+                "function_type" => "MathOptInterface.ScalarAffineFunction{Core.Float64}",
                 "id" => c.value,
-                "set_type" => "MathOptInterface.LessThan{Float64}",
+                "set_type" => "MathOptInterface.LessThan{Core.Float64}",
             ),
             "penalty" => penalty,
         ),

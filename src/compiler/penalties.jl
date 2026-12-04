@@ -641,7 +641,7 @@ function _validate_source_feasibility_rational(
                 "Source constraint $(ci.value) cannot be evaluated in exact arithmetic"
             elseif !_in_source_set_rational(val_q, s)
                 return false,
-                "Candidate assignment violates source constraint $(ci.value) ($(F) in $(S))"
+                "Candidate assignment violates source constraint $(ci.value) ($(_canonical_type_name(F)) in $(_canonical_type_name(S)))"
             end
         end
     end
@@ -2429,7 +2429,7 @@ function _verify_variable_constraint_enforced_rational(
                    (!isnothing(s) && !_in_source_set_rational(val_q, s)) ||
                    (!isnothing(γ_q) && !(val_q in γ_q))
                     return false,
-                    "Source variable constraint $(cid) ($(VI) in $(typeof(s))) is not enforced across all zero-penalty encoded states of variable $(vi.value)"
+                    "Source variable constraint $(cid) ($(_canonical_type_name(VI)) in $(_canonical_type_name(typeof(s)))) is not enforced across all zero-penalty encoded states of variable $(vi.value)"
                 end
             end
             return true, nothing
@@ -2448,7 +2448,7 @@ function _verify_variable_constraint_enforced_rational(
                    (!isnothing(s) && !_in_source_set_rational(val_q, s)) ||
                    (!isnothing(γ_q) && !(val_q in γ_q))
                     return false,
-                    "Source variable constraint $(cid) ($(VI) in $(typeof(s))) is not enforced across all encoded states of variable $(vi.value)"
+                    "Source variable constraint $(cid) ($(_canonical_type_name(VI)) in $(_canonical_type_name(typeof(s)))) is not enforced across all encoded states of variable $(vi.value)"
                 end
             end
             return true, nothing
@@ -2467,7 +2467,7 @@ function _verify_variable_constraint_enforced_rational(
                        (!isnothing(s) && !_in_source_set_rational(val_q, s)) ||
                        (!isnothing(γ_q) && !(val_q in γ_q))
                         return false,
-                        "Source variable constraint $(cid) ($(VI) in $(typeof(s))) is not enforced across all zero-penalty encoded states of variable $(vi.value)"
+                        "Source variable constraint $(cid) ($(_canonical_type_name(VI)) in $(_canonical_type_name(typeof(s)))) is not enforced across all zero-penalty encoded states of variable $(vi.value)"
                     end
                 end
                 return true, nothing
@@ -2486,7 +2486,7 @@ function _verify_variable_constraint_enforced_rational(
                        (!isnothing(s) && !_in_source_set_rational(val_q, s)) ||
                        (!isnothing(γ_q) && !(val_q in γ_q))
                         return false,
-                        "Source variable constraint $(cid) ($(VI) in $(typeof(s))) is not enforced across all encoded states of variable $(vi.value)"
+                        "Source variable constraint $(cid) ($(_canonical_type_name(VI)) in $(_canonical_type_name(typeof(s)))) is not enforced across all encoded states of variable $(vi.value)"
                     end
                 end
                 return true, nothing
@@ -2525,7 +2525,7 @@ function _verify_variable_constraint_enforced_rational(
                    (!isnothing(s) && !_in_source_set_rational(val_q, s)) ||
                    (!isnothing(γ_q) && !(val_q in γ_q))
                     return false,
-                    "Source variable constraint $(cid) ($(VI) in $(typeof(s))) is not enforced across all zero-penalty SOS1 states of variable $(vi.value)"
+                    "Source variable constraint $(cid) ($(_canonical_type_name(VI)) in $(_canonical_type_name(typeof(s)))) is not enforced across all zero-penalty SOS1 states of variable $(vi.value)"
                 end
             end
             return true, nothing
@@ -2598,7 +2598,7 @@ function _verify_variable_constraint_enforced_rational(
             "Source variable binary constraint on variable $(vi.value) (constraint $(cid)) is not enforced across all zero-penalty encoded states"
         else
             return false,
-            "Source variable constraint $(cid) ($(VI) in $(typeof(s))) is not enforced across all zero-penalty encoded states"
+            "Source variable constraint $(cid) ($(_canonical_type_name(VI)) in $(_canonical_type_name(typeof(s)))) is not enforced across all zero-penalty encoded states"
         end
     else
         return false,
@@ -2645,7 +2645,7 @@ function _verify_omitted_constraint_satisfied_rational(
     end
 
     return false,
-    "Source constraint $(ci.value) ($(typeof(f)) in $(typeof(s))) has no generated penalty and is not unconditionally satisfied across all encoded states"
+    "Source constraint $(ci.value) ($(_canonical_type_name(typeof(f))) in $(_canonical_type_name(typeof(s)))) has no generated penalty and is not unconditionally satisfied across all encoded states"
 end
 
 function _verify_all_source_constraints_enforced(
