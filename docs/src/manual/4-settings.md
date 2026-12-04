@@ -21,12 +21,6 @@ ToQUBO.Attributes.Warnings
 
 ## Constraint Feasibility Actions
 
-For direct scalar quadratic inequalities with finite bounds, the default
-architecture verifies apparent redundancy from the source coefficients in
-exact arithmetic. If that check cannot establish redundancy over the encoded
-domain, compilation raises `ToQUBO.Compiler.CompilationError` with status
-`MOI.OTHER_ERROR`.
-
 ```@docs
 ToQUBO.Attributes.IgnoreFeasibleConstraints
 ToQUBO.Attributes.ErrorInfeasibleConstraints
@@ -46,6 +40,12 @@ scale makes square rounding possible. A failed check reports a compilation
 error. Nonquadratic methods retain the original residual magnitude. When
 its exact representation cannot resolve a changed classification, ToQUBO
 reports a compilation error.
+
+For direct scalar quadratic inequalities with finite bounds, the default
+architecture verifies apparent redundancy from the source coefficients in
+exact arithmetic. If that check cannot establish redundancy over the encoded
+domain, compilation raises `ToQUBO.Compiler.CompilationError` with status
+`MOI.OTHER_ERROR`.
 
 ## Solve-Result Feasibility
 
