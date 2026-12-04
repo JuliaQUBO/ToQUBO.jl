@@ -98,7 +98,7 @@ unless a separate opt-in attribute (such as
   symbols, tuples), [`ToQUBO.reformulation_metadata`](@ref) (`schema_version = 2`),
   `PenaltyPolicyMetadata` reasons, and `FeasibilityResult` constraint-type keys
   use canonical defining-module paths independent of `Main` imports (as stable
-  as defining-module paths across package versions). Custom non-built-in value
+  as defining-module paths across package and Julia versions). Custom non-built-in value
   parameters fall back to type-tagged `repr` (dependent on their `show`
   method), and same-named `TypeVar` binders are not distinguished by identity.
   Historical `v0.8.x` (`schema_version = 1`) artifacts used session-dependent

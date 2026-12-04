@@ -5,12 +5,13 @@ const _REFORMULATION_SCHEMA_VERSION = 2
 @doc raw"""
     reformulation_metadata(model_or_metadata)
 
-Return JSON-compatible ToQUBO reformulation metadata (schema version `2`). For a
-live `ToQUBO.Optimizer`, the metadata is generated from the compiled virtual
-model. For a `QUBOTools.AbstractModel` or a metadata dictionary, the metadata is
-read from `metadata["toqubo"]["reformulation"]`. `QUBOTools.backend` skips this
-full metadata payload by default; call `QUBOTools.backend(model; full_metadata = true)`
-when a returned QUBOTools model needs embedded reformulation metadata.
+Return JSON-compatible ToQUBO reformulation metadata. Live optimizers emit
+schema version `2`; stored metadata dictionaries and `QUBOTools.AbstractModel`
+instances are returned with their stored `schema_version` (reading from
+`metadata["toqubo"]["reformulation"]` when wrapped). `QUBOTools.backend` skips
+this full metadata payload by default; call
+`QUBOTools.backend(model; full_metadata = true)` when a returned QUBOTools
+model needs embedded reformulation metadata.
 
 Schema version `2` formats `function_type`, `set_type`, and `julia_type` with
 canonical defining-module names (independent of `Main` imports for built-in type

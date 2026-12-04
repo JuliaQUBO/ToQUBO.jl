@@ -369,7 +369,8 @@ with canonical defining-module names rather than Julia's session-dependent
 - `Base.Enum` value parameters are tagged with their canonical enum type and
   integer value (e.g., `MathOptInterface.ActivationCondition(1)`).
 - Constraint arrays (`source.constraints`, `slack_variables`,
-  `constraint_encodings`, `applied_penalties`) sort tied constraint IDs using
+  `constraint_encodings`, `applied_penalties.constraints`, and
+  `applied_penalties.slack_variables`) sort tied constraint IDs using
   the same canonical traversal key used internally by the compiler.
 - Treat canonical type strings as opaque machine identifiers (not executable
   Julia expressions). They are independent of `Main` imports for built-in type
