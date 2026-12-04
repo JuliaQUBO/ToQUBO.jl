@@ -131,6 +131,24 @@ function test_compiler_stable_fractional_discretization()
                 @test g[z] == round(vals[perm[3]] / eps_sorted; digits = 0)
             end
 
+            # Mixed-sign multi-term fractional residual reduces identically across key permutations.
+            mixed_vals = T[T(-0.3), T(0.7), T(-0.1000004)]
+            eps_mixed = foldl(
+                (a, b) -> PBO.relaxedgcd(a, b; tol = T(1e-6)),
+                sort(mixed_vals),
+            )
+            for perm in ((1, 2, 3), (3, 1, 2), (2, 3, 1))
+                gm = PBO.PBF{VI,T}(
+                    x => mixed_vals[perm[1]],
+                    y => mixed_vals[perm[2]],
+                    z => mixed_vals[perm[3]],
+                )
+                ToQUBO.Compiler._discretize!(gm; stable = true)
+                @test gm[x] == round(mixed_vals[perm[1]] / eps_mixed; digits = 0)
+                @test gm[y] == round(mixed_vals[perm[2]] / eps_mixed; digits = 0)
+                @test gm[z] == round(mixed_vals[perm[3]] / eps_mixed; digits = 0)
+            end
+
             # Strict PBO.discretize! parity on single-term residuals (including negative).
             single = PBO.PBF{VI,T}(x => T(-0.5))
             single_ref = copy(single)
@@ -161,8 +179,57 @@ function test_compiler_stable_fractional_discretization()
             @test g_stable[nothing] == 1.0
         end
 
-        # Certification call sites under heuristic/exact penalty policies stay aligned
-        # with stable fractional discretization across dictionary layouts.
+        # Direct certification call-site regression: on the exact dyadic triple
+        # (1.0, 0.5 + 2^-18, 2^-18), sorted relaxedgcd yields the exact common step
+        # 2^-18 while unsorted orders can fail exactness. StableCompilation() must
+        # certify every variable-coefficient permutation under ObjectiveRangePenalty().
+        let
+            d = 2.0^-18
+            perms = (
+                [1.0, 0.5 + d, d],
+                [0.5 + d, d, 1.0],
+                [d, 1.0, 0.5 + d],
+                [1.0, d, 0.5 + d],
+                [0.5 + d, 1.0, d],
+                [d, 0.5 + d, 1.0],
+            )
+            function compile_dyadic_cert(coeffs; stable::Bool)
+                model = ToQUBO.Optimizer{Float64}()
+                vars = MOI.add_variables(model, 3)
+                foreach(v -> MOI.add_constraint(model, v, MOI.ZeroOne()), vars)
+                ci = MOI.add_constraint(
+                    model,
+                    MOI.ScalarAffineFunction(MOI.ScalarAffineTerm.(coeffs, vars), 0.0),
+                    MOI.EqualTo(0.0),
+                )
+                MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+                MOI.set(
+                    model,
+                    MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                    MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, vars[1])], 0.0),
+                )
+                MOI.set(model, Attributes.Discretize(), true)
+                MOI.set(model, Attributes.StableCompilation(), stable)
+                MOI.set(model, Attributes.PenaltyPolicy(), Attributes.ObjectiveRangePenalty())
+                MOI.optimize!(model)
+                meta = MOI.get(model, Attributes.PenaltyPolicyMetadata())
+                return (;
+                    certified = meta["sufficient_bound"]["certified"],
+                    fallbacks = meta["fallbacks"],
+                    penalty = MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci),
+                )
+            end
+
+            unstable_certs = [compile_dyadic_cert(p; stable = false).certified for p in perms]
+            @test any(!, unstable_certs)
+
+            stable_results = [compile_dyadic_cert(p; stable = true) for p in perms]
+            @test all(r -> r.certified && isempty(r.fallbacks), stable_results)
+            @test length(unique(r.penalty for r in stable_results)) == 1
+        end
+
+        # Layout-invariance smoke test for approximate fractional residuals under
+        # heuristic and objective-range penalty policies.
         for policy in (Attributes.UBPositivePenalty(), Attributes.ObjectiveRangePenalty())
             function compile_certified_fractional(extra_count)
                 model = ToQUBO.Optimizer{Float64}()

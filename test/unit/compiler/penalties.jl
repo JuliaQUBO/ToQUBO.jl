@@ -2150,7 +2150,9 @@ function test_compiler_stable_legacy_maxgap()
 
             # Permutation invariance against high-precision single-rounded reference
             mixed = T[big, -T(0.75), T(0.75), -T(0.5), T(1.5), sub]
-            ref = T(sum(BigFloat.(abs.(mixed); precision = 4096)))
+            ref = setprecision(BigFloat, 4096) do
+                T(sum(BigFloat.(abs.(mixed))))
+            end
             vars_6 = VI.(1:length(mixed))
             for shift in 0:(length(mixed) - 1)
                 rotated = circshift(mixed, shift)
