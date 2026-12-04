@@ -116,7 +116,13 @@ function _method_coefficient(
     return c
 end
 
-function _equality_penalty(model::Virtual.Model, ci::CI, g::PBO.PBF)
+function _equality_penalty(
+    model::Virtual.Model,
+    ci::CI,
+    g::PBO.PBF,
+    arch::AbstractArchitecture = GenericArchitecture();
+    nonnegative::Bool = _is_nonnegative(g),
+)
     method = Attributes.constraint_encoding_method(model, ci)
 
     if method isa Attributes.UnbalancedPenalty
@@ -128,11 +134,59 @@ function _equality_penalty(model::Virtual.Model, ci::CI, g::PBO.PBF)
         ρ = _method_coefficient(model, ci, method.rho, "rho"; positive = true)
 
         return λ * g + ρ * g^2
-    elseif method isa Attributes.QuadraticPenalty && !_is_nonnegative(g)
-        return g^2
+    elseif method isa Attributes.QuadraticPenalty && !nonnegative
+        return _square_constraint_penalty(model, ci, g, arch)
     else
         return g
     end
+end
+
+function _constraint_square_needs_check(g::PBO.PBF{VI,T}) where {T}
+    T <: _ExactSumFloat || return false
+    l1 = zero(T)
+    min_abs = T(Inf)
+    has_nonzero = false
+
+    for (_, c) in g
+        isfinite(c) || return false
+        iszero(c) && continue
+        a = abs(c)
+        l1 += a
+        min_abs = min(min_abs, a)
+        has_nonzero = true
+    end
+
+    has_nonzero || return false
+    return !isfinite(l1) || !isfinite(l1 * l1) ||
+           l1 >= min_abs * ldexp(one(T), precision(T) ÷ 2)
+end
+
+function _square_constraint_penalty(
+    model::Virtual.Model{T},
+    ci::CI,
+    g::PBO.PBF{VI,T},
+    arch::AbstractArchitecture,
+) where {T}
+    p = g^2
+    if arch isa GenericArchitecture && _constraint_square_needs_check(g)
+        if any(!isfinite, values(p))
+            compilation_error!(
+                model,
+                "Squared penalty for constraint $(ci.value) is not finite in $(T) arithmetic";
+                status = "Squared constraint penalty lost precision in exact arithmetic",
+            )
+        end
+        g_q = _pbf_to_rational(g)
+        if isnothing(g_q) || !_pbf_matches_exact_rational(p, g_q^2)
+            compilation_error!(
+                model,
+                "Squared penalty for constraint $(ci.value) lost precision in $(T) arithmetic " *
+                "and may not preserve nonnegativity or the constraint zero set";
+                status = "Squared constraint penalty lost precision in exact arithmetic",
+            )
+        end
+    end
+    return p
 end
 
 function _augmented_lagrangian_penalty(model::Virtual.Model, ci::CI, g::PBO.PBF, ::LT)
@@ -191,7 +245,7 @@ function _inequality_residual(
               (_parse(model, f, s, arch), false)
     discretize = Attributes.discretize(model)
     discretize && _discretize!(model, g)
-    bounds = PBO.bounds(g)
+    bounds = _constraint_bounds(model, g)
 
     if recover_affine
         return _prepare_affine_inequality(model, f, s, g, bounds, discretize, lost; quadratic)
@@ -626,9 +680,10 @@ function constraint(
     end
 
     # Bounds & Slack Variable 
-    l, u = PBO.bounds(g)
+    l, u = _constraint_bounds(model, g)
 
     if l == zero(T) && u == zero(T) # Always feasible
+        _verify_constraint_redundancy!(model, ci, f, s, arch, context)
         if _handle_feasible_constraint(
             model,
             _constraint_message("Always-feasible", f, "=", s.value),
@@ -636,6 +691,7 @@ function constraint(
             return nothing
         end
     elseif u < zero(T) || l > zero(T) # Infeasible
+        _verify_constraint_infeasibility!(model, ci, f, s, arch, context)
         _handle_infeasible_constraint(
             model,
             context,
@@ -643,7 +699,12 @@ function constraint(
         )
     end
 
-    return _equality_penalty(model, ci, g)
+    nonnegative = l >= zero(T)
+    if _is_quadratic_penalty(model, ci) && nonnegative
+        _verify_constraint_sign_definiteness!(model, ci, f, s, arch, context)
+    end
+
+    return _equality_penalty(model, ci, g, arch; nonnegative)
 end
 
 @doc raw"""
@@ -1100,22 +1161,18 @@ function constraint(
     end
 
     # Bounds & Slack Variable 
-    l, u = PBO.bounds(g)
+    l, u = _constraint_bounds(model, g)
 
     if l == zero(T) && u == zero(T) # Always feasible
+        _verify_constraint_redundancy!(model, ci, f, s, arch, context)
         if _handle_feasible_constraint(
             model,
             _constraint_message("Always-feasible", f, "=", s.value),
         )
             return nothing
         end
-    elseif l > zero(T) # Infeasible
-        _handle_infeasible_constraint(
-            model,
-            context,
-            _constraint_message("Infeasible", f, "=", s.value),
-        )
-    elseif u < zero(T) # Infeasible
+    elseif l > zero(T) || u < zero(T) # Infeasible
+        _verify_constraint_infeasibility!(model, ci, f, s, arch, context)
         _handle_infeasible_constraint(
             model,
             context,
@@ -1123,26 +1180,147 @@ function constraint(
         )
     end
 
-    if _is_quadratic_penalty(model, ci) && !_is_nonnegative(g)
-        gadget = _boolean_logic_gadget_penalty(model, f, g)
+    nonnegative = l >= zero(T)
+    if _is_quadratic_penalty(model, ci)
+        if nonnegative
+            _verify_constraint_sign_definiteness!(model, ci, f, s, arch, context)
+        else
+            gadget = _boolean_logic_gadget_penalty(model, f, g)
 
-        if !isnothing(gadget)
-            gadget_pbf, needs_quadratization = gadget
+            if !isnothing(gadget)
+                gadget_pbf, needs_quadratization = gadget
 
-            if needs_quadratization
-                MOI.set(model, Attributes.Quadratize(), true)
+                if needs_quadratization
+                    MOI.set(model, Attributes.Quadratize(), true)
+                end
+
+                return gadget_pbf
             end
 
-            return gadget_pbf
+            # Tell the compiler that quadratization is necessary
+            MOI.set(model, Attributes.Quadratize(), true)
         end
-
-        # Tell the compiler that quadratization is necessary
-        MOI.set(model, Attributes.Quadratize(), true)
     end
 
-    return _equality_penalty(model, ci, g)
+    return _equality_penalty(model, ci, g, arch; nonnegative)
 end
 
+
+_constraint_set_rhs(s::EQ) = s.value
+_constraint_set_rhs(s::LT) = s.upper
+_constraint_set_rhs(s::GT) = s.lower
+
+_constraint_function_label(::SAF) = "affine"
+_constraint_function_label(::SQF) = "quadratic"
+_constraint_function_label(::SNF) = "nonlinear"
+
+_constraint_set_label(::EQ) = "equality"
+_constraint_set_label(::Union{LT,GT}) = "inequality"
+
+function _verify_constraint_classification!(
+    model::Virtual.Model{T},
+    ci::CI,
+    f::Union{SAF{T},SQF{T},SNF},
+    s::Union{EQ{T},LT{T},GT{T}},
+    arch::AbstractArchitecture,
+    context::_ConstraintFeasibilityContext,
+    kind::Symbol,
+) where {T}
+    arch isa GenericArchitecture || return nothing
+    if kind === :infeasibility && !(context isa _DirectConstraintContext)
+        return nothing
+    end
+    isfinite(_constraint_set_rhs(s)) || return nothing
+
+    fn_label = _constraint_function_label(f)
+    set_label = _constraint_set_label(s)
+    kind_label = if kind === :redundancy
+        "redundancy"
+    elseif kind === :infeasibility
+        "infeasibility"
+    else
+        "sign definiteness"
+    end
+    status = "$(uppercasefirst(fn_label)) $(set_label) $(kind_label) could not be verified in exact arithmetic"
+
+    # The rounded residual can hide a violation, fabricate infeasibility, or
+    # mask a negative residual value during parsing, discretization, or
+    # summation. Prove the classification directly from the exact source.
+    r_q = _parse_set_exact_rational(model, f, s)
+    if isnothing(r_q)
+        compilation_error!(
+            model,
+            "Cannot verify $(kind_label) of $(fn_label) $(set_label) $(ci.value) in exact " *
+            "arithmetic because the source expression or encoded variable expansions " *
+            "could not be converted to exact rationals";
+            status = status,
+        )
+    end
+
+    l_q, u_q = _pbf_bounds_rational(r_q)
+    verified, bound_desc, detail = if kind === :redundancy
+        if s isa EQ{T}
+            (l_q == 0 && u_q == 0),
+            "bounds [$(l_q), $(u_q)] != [0, 0]",
+            "the rounded residual or bound may hide a source violation"
+        elseif s isa LT{T}
+            (u_q <= 0),
+            "upper bound $(u_q) > 0",
+            "the rounded bound may hide a source violation"
+        else
+            (l_q >= 0),
+            "lower bound $(l_q) < 0",
+            "the rounded bound may hide a source violation"
+        end
+    elseif kind === :infeasibility
+        if s isa EQ{T}
+            (l_q > 0 || u_q < 0),
+            "bounds [$(l_q), $(u_q)] contain 0",
+            "the rounded bound may falsely indicate infeasibility"
+        elseif s isa LT{T}
+            (l_q > 0),
+            "lower bound $(l_q) <= 0",
+            "the rounded bound may falsely indicate infeasibility"
+        else
+            (u_q < 0),
+            "upper bound $(u_q) >= 0",
+            "the rounded bound may falsely indicate infeasibility"
+        end
+    else # :sign_definiteness
+        if s isa GT{T}
+            (u_q <= 0),
+            "upper bound $(u_q) > 0",
+            "the rounded bound may permit a negative linear penalty"
+        else
+            (l_q >= 0),
+            "lower bound $(l_q) < 0",
+            "the rounded bound may permit a negative linear penalty"
+        end
+    end
+
+    if !verified
+        compilation_error!(
+            model,
+            "Cannot verify $(kind_label) of $(fn_label) $(set_label) $(ci.value) in exact " *
+            "arithmetic (conservative exact $(bound_desc)); $(detail)";
+            status = status,
+        )
+    end
+
+    return nothing
+end
+
+function _verify_constraint_redundancy!(model, ci, f, s, arch, context)
+    return _verify_constraint_classification!(model, ci, f, s, arch, context, :redundancy)
+end
+
+function _verify_constraint_infeasibility!(model, ci, f, s, arch, context)
+    return _verify_constraint_classification!(model, ci, f, s, arch, context, :infeasibility)
+end
+
+function _verify_constraint_sign_definiteness!(model, ci, f, s, arch, context)
+    return _verify_constraint_classification!(model, ci, f, s, arch, context, :sign_definiteness)
+end
 
 function _verify_native_quadratic_redundancy!(
     model::Virtual.Model{T},
@@ -1152,38 +1330,7 @@ function _verify_native_quadratic_redundancy!(
     arch::AbstractArchitecture,
     context::_ConstraintFeasibilityContext,
 ) where {T}
-    if arch isa GenericArchitecture && context isa _DirectConstraintContext
-        rhs = s isa LT{T} ? s.upper : s.lower
-        isfinite(rhs) || return nothing
-
-        # The rounded residual can hide a violation during parsing,
-        # discretization or summation. Prove redundancy from the source.
-        r_q = _parse_set_exact_rational(model, f, s)
-        if isnothing(r_q)
-            compilation_error!(
-                model,
-                "Cannot verify redundancy of quadratic inequality $(ci.value) in exact " *
-                "arithmetic because the source expression or encoded variable expansions " *
-                "could not be converted to exact rationals";
-                status = "Quadratic inequality redundancy could not be verified in exact arithmetic",
-            )
-        end
-
-        l_q, u_q = _pbf_bounds_rational(r_q)
-        verified = s isa LT{T} ? (u_q <= 0) : (l_q >= 0)
-        if !verified
-            bound_desc = s isa LT{T} ? "upper bound $(u_q) > 0" : "lower bound $(l_q) < 0"
-            compilation_error!(
-                model,
-                "Cannot verify redundancy of quadratic inequality $(ci.value) in exact " *
-                "arithmetic (conservative exact $(bound_desc)); the rounded bound may " *
-                "hide a source violation";
-                status = "Quadratic inequality redundancy could not be verified in exact arithmetic",
-            )
-        end
-    end
-
-    return nothing
+    return _verify_constraint_redundancy!(model, ci, f, s, arch, context)
 end
 
 @doc raw"""
@@ -1239,10 +1386,10 @@ function constraint(
     end
 
     # Bounds & Slack Variable 
-    l, u = PBO.bounds(g)
+    l, u = _constraint_bounds(model, g)
 
     if u <= zero(T) # Always feasible
-        _verify_native_quadratic_redundancy!(model, ci, f, s, arch, context)
+        _verify_constraint_redundancy!(model, ci, f, s, arch, context)
         if _handle_feasible_constraint(
             model,
             _constraint_message("Always-feasible", f, "<=", s.upper),
@@ -1250,6 +1397,7 @@ function constraint(
             return nothing
         end
     elseif l > zero(T) # Infeasible
+        _verify_constraint_infeasibility!(model, ci, f, s, arch, context)
         _handle_infeasible_constraint(
             model,
             context,
@@ -1263,7 +1411,8 @@ function constraint(
         return _unbalanced_penalty(model, ci, g, s)
     end
 
-    if _is_nonnegative(g)
+    if l >= zero(T)
+        _verify_constraint_sign_definiteness!(model, ci, f, s, arch, context)
         return g
     end
 
@@ -1282,7 +1431,7 @@ function constraint(
     # Tell the compiler that quadratization is necessary
     MOI.set(model, Attributes.Quadratize(), true)
 
-    return g^2
+    return _square_constraint_penalty(model, ci, g, arch)
 end
 
 function constraint(
@@ -1362,10 +1511,10 @@ function constraint(
     end
 
     # Bounds & Slack Variable 
-    l, u = PBO.bounds(g)
+    l, u = _constraint_bounds(model, g)
 
     if l >= zero(T) # Always feasible
-        _verify_native_quadratic_redundancy!(model, ci, f, s, arch, context)
+        _verify_constraint_redundancy!(model, ci, f, s, arch, context)
         if _handle_feasible_constraint(
             model,
             _constraint_message("Always-feasible", f, ">=", s.lower),
@@ -1373,6 +1522,7 @@ function constraint(
             return nothing
         end
     elseif u < zero(T) # Infeasible
+        _verify_constraint_infeasibility!(model, ci, f, s, arch, context)
         _handle_infeasible_constraint(
             model,
             context,
@@ -1386,7 +1536,8 @@ function constraint(
         return _unbalanced_penalty(model, ci, g, s)
     end
 
-    if _is_nonpositive(g)
+    if u <= zero(T)
+        _verify_constraint_sign_definiteness!(model, ci, f, s, arch, context)
         return -g
     end
 
@@ -1405,7 +1556,7 @@ function constraint(
     # Tell the compiler that quadratization is necessary
     MOI.set(model, Attributes.Quadratize(), true)
 
-    return g^2
+    return _square_constraint_penalty(model, ci, g, arch)
 end
 
 function constraint(
@@ -1432,9 +1583,10 @@ function constraint(
         _discretize!(model, g)
     end
 
-    l, u = PBO.bounds(g)
+    l, u = _constraint_bounds(model, g)
 
     if l == zero(T) && u == zero(T)
+        _verify_constraint_redundancy!(model, ci, f, s, arch, context)
         if _handle_feasible_constraint(
             model,
             _constraint_message("Always-feasible", f, "=", s.value),
@@ -1442,6 +1594,7 @@ function constraint(
             return nothing
         end
     elseif l > zero(T) || u < zero(T)
+        _verify_constraint_infeasibility!(model, ci, f, s, arch, context)
         _handle_infeasible_constraint(
             model,
             context,
@@ -1449,21 +1602,26 @@ function constraint(
         )
     end
 
-    if _is_quadratic_penalty(model, ci) && !_is_nonnegative(g)
-        gadget = _boolean_logic_gadget_penalty(model, f, g)
+    nonnegative = l >= zero(T)
+    if _is_quadratic_penalty(model, ci)
+        if nonnegative
+            _verify_constraint_sign_definiteness!(model, ci, f, s, arch, context)
+        else
+            gadget = _boolean_logic_gadget_penalty(model, f, g)
 
-        if !isnothing(gadget)
-            gadget_pbf, needs_quadratization = gadget
+            if !isnothing(gadget)
+                gadget_pbf, needs_quadratization = gadget
 
-            if needs_quadratization || PBO.degree(gadget_pbf) > 2
-                MOI.set(model, Attributes.Quadratize(), true)
+                if needs_quadratization || PBO.degree(gadget_pbf) > 2
+                    MOI.set(model, Attributes.Quadratize(), true)
+                end
+
+                return gadget_pbf
             end
-
-            return gadget_pbf
         end
     end
 
-    p = _equality_penalty(model, ci, g)
+    p = _equality_penalty(model, ci, g, arch; nonnegative)
 
     if PBO.degree(p) > 2
         MOI.set(model, Attributes.Quadratize(), true)
@@ -1496,9 +1654,10 @@ function constraint(
         _discretize!(model, g)
     end
 
-    l, u = PBO.bounds(g)
+    l, u = _constraint_bounds(model, g)
 
     if u <= zero(T)
+        _verify_constraint_redundancy!(model, ci, f, s, arch, context)
         if _handle_feasible_constraint(
             model,
             _constraint_message("Always-feasible", f, "<=", s.upper),
@@ -1506,6 +1665,7 @@ function constraint(
             return nothing
         end
     elseif l > zero(T)
+        _verify_constraint_infeasibility!(model, ci, f, s, arch, context)
         _handle_infeasible_constraint(
             model,
             context,
@@ -1517,7 +1677,8 @@ function constraint(
         _unbalanced_penalty(model, ci, g, s)
     elseif _is_augmented_lagrangian(model, ci)
         _augmented_lagrangian_penalty(model, ci, g, s)
-    elseif _is_nonnegative(g)
+    elseif l >= zero(T)
+        _verify_constraint_sign_definiteness!(model, ci, f, s, arch, context)
         g
     else
         S = (zero(T), abs(l))
@@ -1531,7 +1692,7 @@ function constraint(
             g[ω] += c
         end
 
-        g^2
+        _square_constraint_penalty(model, ci, g, arch)
     end
 
     if PBO.degree(p) > 2
@@ -1589,9 +1750,10 @@ function constraint(
         _discretize!(model, g)
     end
 
-    l, u = PBO.bounds(g)
+    l, u = _constraint_bounds(model, g)
 
     if l >= zero(T)
+        _verify_constraint_redundancy!(model, ci, f, s, arch, context)
         if _handle_feasible_constraint(
             model,
             _constraint_message("Always-feasible", f, ">=", s.lower),
@@ -1599,6 +1761,7 @@ function constraint(
             return nothing
         end
     elseif u < zero(T)
+        _verify_constraint_infeasibility!(model, ci, f, s, arch, context)
         _handle_infeasible_constraint(
             model,
             context,
@@ -1610,7 +1773,8 @@ function constraint(
         _unbalanced_penalty(model, ci, g, s)
     elseif _is_augmented_lagrangian(model, ci)
         _augmented_lagrangian_penalty(model, ci, g, s)
-    elseif _is_nonpositive(g)
+    elseif u <= zero(T)
+        _verify_constraint_sign_definiteness!(model, ci, f, s, arch, context)
         -g
     else
         S = (zero(T), abs(u))
@@ -1624,7 +1788,7 @@ function constraint(
             g[ω] -= c
         end
 
-        g^2
+        _square_constraint_penalty(model, ci, g, arch)
     end
 
     if PBO.degree(p) > 2

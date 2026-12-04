@@ -41,19 +41,25 @@ error. Nonquadratic methods retain the original residual magnitude. When
 its exact representation cannot resolve a changed classification, ToQUBO
 reports a compilation error.
 
-For direct scalar quadratic inequalities with finite bounds (including
-`MOI.Interval` rows lowered to `LessThan`/`GreaterThan`, such as via
-`MOI.Bridges.Constraint.SplitInterval` or direct compiler calls; interval rows
-bridged through `ScalarSlackBridge` are compiled as equalities and are not
-covered), the default architecture verifies apparent redundancy
-from the source coefficients using conservative termwise exact bounds over the
-encoded domain. This check applies regardless of
-[`ToQUBO.Attributes.IgnoreFeasibleConstraints`](@ref) so a rounded residual
-neither drops a violating row nor retains a corrupted penalty. If the
-conservative exact check cannot establish redundancy (including for correlated
-redundant rows whose termwise bound is inconclusive, or expressions without an
-exact rational conversion), compilation raises
-`ToQUBO.Compiler.CompilationError` with status `MOI.OTHER_ERROR`.
+For native scalar equalities (`ScalarAffineFunction`, `ScalarQuadraticFunction`,
+`ScalarNonlinearFunction` in `EqualTo`) and non-affine scalar inequalities
+(`ScalarQuadraticFunction` and `ScalarNonlinearFunction` in `LessThan`,
+`GreaterThan`, or `MOI.Interval` lowered to `LessThan`/`GreaterThan`, as well
+as indicator inner constraints) with finite set endpoints, the default
+architecture verifies apparent redundancy, direct-constraint infeasibility, and
+sign-definite linear-penalty shortcuts from the source coefficients using
+conservative termwise exact bounds over the encoded domain. When a squared
+quadratic penalty has a wide enough coefficient span that IEEE floating-point
+squaring can lose precision (`Float16`, `Float32`, `Float64`), ToQUBO also
+verifies the squared penalty against exact rational squaring. Under
+[`ToQUBO.Attributes.StableCompilation`](@ref), constraint residual bounds are
+computed independently of dictionary traversal order (exact single-rounded
+bounds for `Float16`, `Float32`, and `Float64`; deterministic `PBO.varlt` order
+for other floating-point types). If any exact verification fails—including when
+conservative termwise bounds are inconclusive or an expression lacks an exact
+rational conversion—compilation raises `ToQUBO.Compiler.CompilationError` with
+status `MOI.OTHER_ERROR` rather than omitting a violating constraint, misreporting
+`MOI.INFEASIBLE`, or emitting a corrupted penalty.
 
 ## Solve-Result Feasibility
 

@@ -316,13 +316,21 @@ function test_compiler_quadratic_inequality_bound_rounding()
                     msg,
                 )
             else
-                MOI.optimize!(model)
                 if ignore_feasible
+                    MOI.optimize!(model)
                     @test isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
                     metadata = MOI.get(model, Attributes.PenaltyPolicyMetadata())
                     @test metadata["sufficient_bound"]["certified"] === true
                 else
-                    @test !isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+                    # Retaining a 2^54-scale redundant quadratic inequality passes the
+                    # redundancy guard and then hits squared-penalty precision verification
+                    # because squaring in Float64 drops O(1) terms next to 2^108.
+                    @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+                    @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+                    @test occursin(
+                        "Squared constraint penalty lost precision",
+                        MOI.get(model, MOI.RawStatusString()),
+                    )
                 end
             end
         end
@@ -428,6 +436,28 @@ function test_compiler_quadratic_inequality_bound_rounding()
             @test isnothing(ToQUBO.Compiler.constraint(model, ci_inf, f, s_inf, arch))
         end
 
+        # Benign retained redundant quadratic inequality compiles cleanly.
+        let
+            model = ToQUBO.Optimizer{Float64}()
+            (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
+            f = MOI.ScalarQuadraticFunction(
+                [MOI.ScalarQuadraticTerm(1.0, x, y)],
+                [MOI.ScalarAffineTerm(4.0, y)],
+                0.0,
+            )
+            ci = MOI.add_constraint(model, f, MOI.LessThan(8.0))
+            obj = MOI.ScalarAffineFunction(
+                [MOI.ScalarAffineTerm(-1.0, x), MOI.ScalarAffineTerm(-1.0, y)],
+                0.0,
+            )
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(model, MOI.ObjectiveFunction{typeof(obj)}(), obj)
+            MOI.set(model, Attributes.IgnoreFeasibleConstraints(), false)
+            MOI.set(model, Attributes.Warnings(), false)
+            MOI.optimize!(model)
+            @test !isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci))
+        end
+
         # Encoded non-binary integer variable with a genuinely redundant quadratic bound.
         model = ToQUBO.Optimizer{Float64}()
         x = MOI.add_variable(model)
@@ -445,8 +475,8 @@ function test_compiler_quadratic_inequality_bound_rounding()
         @test MOI.get(model, Attributes.PenaltyPolicyMetadata())["sufficient_bound"]["certified"] === true
     end
 
-    # Custom architecture and non-direct feasibility context bypass the guard.
-    @testset "Guard bypass for custom architecture and non-direct context" begin
+    # Custom architecture bypasses the guard; indicator context is guarded against false omission.
+    @testset "Guard bypass for custom architecture and indicator protection" begin
         model = ToQUBO.Optimizer{Float64}()
         (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
         f = MOI.ScalarQuadraticFunction(
@@ -467,15 +497,13 @@ function test_compiler_quadratic_inequality_bound_rounding()
                 ToQUBO.Compiler._DIRECT_CONSTRAINT,
             ),
         )
-        @test isnothing(
-            ToQUBO.Compiler._verify_native_quadratic_redundancy!(
-                model,
-                ci,
-                f,
-                s,
-                arch,
-                ToQUBO.Compiler._IndicatorConstraintContext(),
-            ),
+        @test_throws ToQUBO.Compiler.CompilationError ToQUBO.Compiler._verify_native_quadratic_redundancy!(
+            model,
+            ci,
+            f,
+            s,
+            arch,
+            ToQUBO.Compiler._IndicatorConstraintContext(),
         )
     end
 
@@ -1728,6 +1756,463 @@ function test_compiler_constraints_boolean_logic_gadgets()
     return nothing
 end
 
+function test_compiler_exact_constraint_bound_guards()
+    L = 2.0^54
+    arch = ToQUBO.Compiler.GenericArchitecture()
+
+    @testset "Exact constraint bound, classification, and squaring guards" begin
+        # 1. SQF inequality false infeasibility must never report MOI.INFEASIBLE.
+        for stable in (false, true), σ in (1.0, -1.0)
+            model = ToQUBO.Optimizer{Float64}()
+            vars = MOI.add_variables(model, 7)
+            foreach(v -> MOI.add_constraint(model, v, MOI.ZeroOne()), vars)
+            x, x2 = vars[1], vars[7]
+            ys = vars[2:6]
+            qterms = [MOI.ScalarQuadraticTerm(-σ * L, x, x2)]
+            aterms = [MOI.ScalarAffineTerm(-σ * 1.0, y) for y in ys]
+            f = MOI.ScalarQuadraticFunction(qterms, aterms, σ * (L + 4.0))
+            s = σ > 0 ? MOI.LessThan(0.0) : MOI.GreaterThan(0.0)
+            MOI.add_constraint(model, f, s)
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(
+                model,
+                MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, x)], 0.0),
+            )
+            MOI.set(model, Attributes.ErrorInfeasibleConstraints(), true)
+            MOI.set(model, Attributes.StableCompilation(), stable)
+            MOI.set(model, Attributes.Warnings(), false)
+            @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+            @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+        end
+
+        # Benign genuinely infeasible SQF inequality still reports MOI.INFEASIBLE.
+        for σ in (1.0, -1.0)
+            model = ToQUBO.Optimizer{Float64}()
+            (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
+            f = MOI.ScalarQuadraticFunction(
+                [MOI.ScalarQuadraticTerm(σ * 1.0, x, y)],
+                MOI.ScalarAffineTerm{Float64}[],
+                σ * 1.0,
+            )
+            s = σ > 0 ? MOI.LessThan(0.0) : MOI.GreaterThan(0.0)
+            MOI.add_constraint(model, f, s)
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(
+                model,
+                MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, x)], 0.0),
+            )
+            MOI.set(model, Attributes.ErrorInfeasibleConstraints(), true)
+            MOI.set(model, Attributes.Warnings(), false)
+            @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+            @test MOI.get(model, Attributes.CompilationStatus()) == MOI.INFEASIBLE
+        end
+
+        # 2. SQF inequality false sign-definite shortcut and squared precision loss.
+        for stable in (false, true), σ in (1.0, -1.0), (qcoeff, acoeff) in ((-1.0, -L), (-L, -1.0))
+            model = ToQUBO.Optimizer{Float64}()
+            (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
+            f = MOI.ScalarQuadraticFunction(
+                [MOI.ScalarQuadraticTerm(σ * qcoeff, x, y)],
+                [MOI.ScalarAffineTerm(σ * acoeff, y)],
+                σ * L,
+            )
+            s = σ > 0 ? MOI.LessThan(0.0) : MOI.GreaterThan(0.0)
+            MOI.add_constraint(model, f, s)
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(
+                model,
+                MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                MOI.ScalarAffineFunction(
+                    [MOI.ScalarAffineTerm(1.0, x), MOI.ScalarAffineTerm(1.0, y)],
+                    0.0,
+                ),
+            )
+            MOI.set(model, Attributes.StableCompilation(), stable)
+            MOI.set(model, Attributes.Warnings(), false)
+            @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+            @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+        end
+
+        # 3. SNF inequality false omission, false infeasibility, and false sign-definite shortcut.
+        for stable in (false, true), σ in (1.0, -1.0), (c1, c2) in ((1.0, L), (L, 1.0))
+            model = ToQUBO.Optimizer{Float64}()
+            (x, y, z), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 3))
+            expr = MOI.ScalarNonlinearFunction(
+                :+,
+                Any[
+                    MOI.ScalarNonlinearFunction(:*, Any[σ * c1, x, y, z]),
+                    MOI.ScalarNonlinearFunction(:*, Any[σ * c2, y]),
+                ],
+            )
+            s = σ > 0 ? MOI.LessThan(L) : MOI.GreaterThan(-L)
+            MOI.add_constraint(model, expr, s)
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(
+                model,
+                MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(-1.0, v) for v in (x, y, z)], 0.0),
+            )
+            MOI.set(model, Attributes.StableCompilation(), stable)
+            MOI.set(model, Attributes.Warnings(), false)
+            @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+            @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+        end
+
+        # SNF false infeasibility and false sign-definite shortcut.
+        for stable in (false, true)
+            # (L + 4) - L*x*y*z - w1..w5 <= 0 (feasible at all-ones with value -1)
+            model = ToQUBO.Optimizer{Float64}()
+            vars = MOI.add_variables(model, 8)
+            foreach(v -> MOI.add_constraint(model, v, MOI.ZeroOne()), vars)
+            x, y, z = vars[1:3]
+            ws = vars[4:8]
+            terms = Any[L + 4.0, MOI.ScalarNonlinearFunction(:*, Any[-L, x, y, z])]
+            for w in ws
+                push!(terms, MOI.ScalarNonlinearFunction(:*, Any[-1.0, w]))
+            end
+            expr = MOI.ScalarNonlinearFunction(:+, terms)
+            MOI.add_constraint(model, expr, MOI.LessThan(0.0))
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(
+                model,
+                MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, x)], 0.0),
+            )
+            MOI.set(model, Attributes.ErrorInfeasibleConstraints(), true)
+            MOI.set(model, Attributes.StableCompilation(), stable)
+            MOI.set(model, Attributes.Warnings(), false)
+            @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+            @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+
+            # L - L*y - x*y*z <= 0 (exact min -1 at all-ones)
+            model2 = ToQUBO.Optimizer{Float64}()
+            (a, b, c), _ = MOI.add_constrained_variables(model2, fill(MOI.ZeroOne(), 3))
+            expr2 = MOI.ScalarNonlinearFunction(
+                :+,
+                Any[
+                    L,
+                    MOI.ScalarNonlinearFunction(:*, Any[-L, b]),
+                    MOI.ScalarNonlinearFunction(:*, Any[-1.0, a, b, c]),
+                ],
+            )
+            MOI.add_constraint(model2, expr2, MOI.LessThan(0.0))
+            MOI.set(model2, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(
+                model2,
+                MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, a)], 0.0),
+            )
+            MOI.set(model2, Attributes.StableCompilation(), stable)
+            MOI.set(model2, Attributes.Warnings(), false)
+            @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model2)
+            @test MOI.get(model2, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+        end
+
+        # Benign SNF redundant and infeasible controls remain intact.
+        let
+            model = ToQUBO.Optimizer{Float64}()
+            (x, y, z), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 3))
+            expr = MOI.ScalarNonlinearFunction(:*, Any[x, y, z])
+            ci_red = MOI.add_constraint(model, expr, MOI.LessThan(2.0))
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(
+                model,
+                MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(-1.0, x)], 0.0),
+            )
+            MOI.set(model, Attributes.Warnings(), false)
+            MOI.optimize!(model)
+            @test isnothing(MOI.get(model, Attributes.ConstraintEncodingPenalty(), ci_red))
+
+            model_inf = ToQUBO.Optimizer{Float64}()
+            (a, b, c), _ = MOI.add_constrained_variables(model_inf, fill(MOI.ZeroOne(), 3))
+            expr_inf = MOI.ScalarNonlinearFunction(
+                :+,
+                Any[1.0, MOI.ScalarNonlinearFunction(:*, Any[a, b, c])],
+            )
+            MOI.add_constraint(model_inf, expr_inf, MOI.LessThan(0.0))
+            MOI.set(model_inf, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(
+                model_inf,
+                MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, a)], 0.0),
+            )
+            MOI.set(model_inf, Attributes.ErrorInfeasibleConstraints(), true)
+            MOI.set(model_inf, Attributes.Warnings(), false)
+            @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model_inf)
+            @test MOI.get(model_inf, Attributes.CompilationStatus()) == MOI.INFEASIBLE
+        end
+
+        # 4. Equality guards (SAF, SQF, SNF): parse cancellation, false infeasibility,
+        # and false sign-definite shortcut / squaring precision loss.
+        @testset "Equality guards (SAF, SQF, SNF)" begin
+            # SAF equality parse cancellation on distinct fixed integer variables:
+            # L*x + 1.0*w - L*y == 0 has exact value 1 == 0 (infeasible), but float
+            # accumulation of expansions cancels 1.0 to 0.0.
+            let
+                model = ToQUBO.Optimizer{Float64}()
+                x, _ = MOI.add_constrained_variable(model, MOI.Integer())
+                w, _ = MOI.add_constrained_variable(model, MOI.Integer())
+                y, _ = MOI.add_constrained_variable(model, MOI.Integer())
+                for v in (x, w, y)
+                    MOI.add_constraint(model, v, MOI.Interval(1.0, 1.0))
+                end
+                f = MOI.ScalarAffineFunction(
+                    [
+                        MOI.ScalarAffineTerm(L, x),
+                        MOI.ScalarAffineTerm(1.0, w),
+                        MOI.ScalarAffineTerm(-L, y),
+                    ],
+                    0.0,
+                )
+                MOI.add_constraint(model, f, MOI.EqualTo(0.0))
+                MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+                MOI.set(
+                    model,
+                    MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                    MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, x)], 0.0),
+                )
+                MOI.set(model, Attributes.Warnings(), false)
+                @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+                @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+                @test occursin(
+                    "Affine equality redundancy",
+                    MOI.get(model, MOI.RawStatusString()),
+                )
+            end
+
+            # Direct compiler call on uncanonicalized SAF equality L*x + 1.0*x - L*x == 0.
+            let
+                model = ToQUBO.Virtual.Model{Float64}()
+                x, _ = MOI.add_constrained_variable(model.source_model, MOI.ZeroOne())
+                ToQUBO.Compiler.variables!(model, arch)
+                f = MOI.ScalarAffineFunction(
+                    [
+                        MOI.ScalarAffineTerm(L, x),
+                        MOI.ScalarAffineTerm(1.0, x),
+                        MOI.ScalarAffineTerm(-L, x),
+                    ],
+                    0.0,
+                )
+                s = MOI.EqualTo(0.0)
+                ci = MOI.ConstraintIndex{typeof(f),typeof(s)}(1)
+                @test_throws ToQUBO.Compiler.CompilationError ToQUBO.Compiler.constraint(
+                    model, ci, f, s, arch,
+                )
+                @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+                @test occursin(
+                    "Affine equality redundancy",
+                    MOI.get(model, MOI.RawStatusString()),
+                )
+            end
+
+            # SQF diagonal equality parse cancellation: 0.5*(2*L)*x^2 + (1 - L)*x == 0
+            # via separate quadratic (2*L*x^2 -> L*x) and affine (1.0*x - L*x) terms.
+            let
+                model = ToQUBO.Optimizer{Float64}()
+                x, _ = MOI.add_constrained_variable(model, MOI.ZeroOne())
+                # MOI keeps quadratic and affine fields separate; ToQUBO._parse merges
+                # 0.5*(2*L) = L with (-L + 1.0) only after adding quadratic then affine.
+                f = MOI.ScalarQuadraticFunction(
+                    [MOI.ScalarQuadraticTerm(2.0 * L, x, x)],
+                    [MOI.ScalarAffineTerm(1.0, x)],
+                    0.0,
+                )
+                # Use two distinct fixed integer vars plus x so MOI does not drop 1.0*x:
+                # L*x^2 + 1.0*x - L*x == 0 using diagonal x*x and affine terms in virtual model.
+                vm = ToQUBO.Virtual.Model{Float64}()
+                vx, _ = MOI.add_constrained_variable(vm.source_model, MOI.ZeroOne())
+                ToQUBO.Compiler.variables!(vm, arch)
+                f_sqf = MOI.ScalarQuadraticFunction(
+                    [MOI.ScalarQuadraticTerm(2.0 * L, vx, vx)],
+                    [MOI.ScalarAffineTerm(1.0, vx), MOI.ScalarAffineTerm(-L, vx)],
+                    0.0,
+                )
+                s_eq = MOI.EqualTo(0.0)
+                ci_sqf = MOI.ConstraintIndex{typeof(f_sqf),typeof(s_eq)}(1)
+                @test_throws ToQUBO.Compiler.CompilationError ToQUBO.Compiler.constraint(
+                    vm, ci_sqf, f_sqf, s_eq, arch,
+                )
+                @test MOI.get(vm, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+                @test occursin(
+                    "Quadratic equality redundancy",
+                    MOI.get(vm, MOI.RawStatusString()),
+                )
+            end
+
+            # SAF equality false infeasibility: (L + 4) - L*x - y1..y5 == 0 (feasible at all-ones
+            # if constant is L + 5, or L + 4 - L*x - y1..y4 == 0 at all-ones -> exact 0).
+            for stable in (false, true)
+                model = ToQUBO.Optimizer{Float64}()
+                vars = MOI.add_variables(model, 6)
+                foreach(v -> MOI.add_constraint(model, v, MOI.ZeroOne()), vars)
+                x = vars[1]
+                ys = vars[2:6]
+                aterms = vcat(
+                    [MOI.ScalarAffineTerm(-L, x)],
+                    [MOI.ScalarAffineTerm(-1.0, y) for y in ys],
+                )
+                f = MOI.ScalarAffineFunction(aterms, L + 4.0)
+                MOI.add_constraint(model, f, MOI.EqualTo(0.0))
+                MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+                MOI.set(
+                    model,
+                    MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                    MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, x)], 0.0),
+                )
+                MOI.set(model, Attributes.ErrorInfeasibleConstraints(), true)
+                MOI.set(model, Attributes.StableCompilation(), stable)
+                MOI.set(model, Attributes.Warnings(), false)
+                @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+                @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+            end
+
+            # SAF equality false sign-definite shortcut / squaring precision loss:
+            # L - L*y - x == 0 has exact residual -1 at (1, 1).
+            for stable in (false, true)
+                model = ToQUBO.Optimizer{Float64}()
+                (x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 2))
+                f = MOI.ScalarAffineFunction(
+                    [MOI.ScalarAffineTerm(-1.0, x), MOI.ScalarAffineTerm(-L, y)],
+                    L,
+                )
+                MOI.add_constraint(model, f, MOI.EqualTo(0.0))
+                MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+                MOI.set(
+                    model,
+                    MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                    MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, x)], 0.0),
+                )
+                MOI.set(model, Attributes.StableCompilation(), stable)
+                MOI.set(model, Attributes.Warnings(), false)
+                @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+                @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+            end
+
+            # SNF equality false sign-definite shortcut / squaring precision loss:
+            # L - L*y - x*y*z == 0.
+            for stable in (false, true)
+                model = ToQUBO.Optimizer{Float64}()
+                (x, y, z), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 3))
+                expr = MOI.ScalarNonlinearFunction(
+                    :+,
+                    Any[
+                        L,
+                        MOI.ScalarNonlinearFunction(:*, Any[-L, y]),
+                        MOI.ScalarNonlinearFunction(:*, Any[-1.0, x, y, z]),
+                    ],
+                )
+                MOI.add_constraint(model, expr, MOI.EqualTo(0.0))
+                MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+                MOI.set(
+                    model,
+                    MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                    MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(1.0, x)], 0.0),
+                )
+                MOI.set(model, Attributes.StableCompilation(), stable)
+                MOI.set(model, Attributes.Warnings(), false)
+                @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+                @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+            end
+        end
+
+        # 5. Indicator constraint with falsely redundant quadratic inner inequality is guarded.
+        let
+            model = ToQUBO.Optimizer{Float64}()
+            (a, x, y), _ = MOI.add_constrained_variables(model, fill(MOI.ZeroOne(), 3))
+            f = MOI.VectorQuadraticFunction(
+                [MOI.VectorQuadraticTerm(2, MOI.ScalarQuadraticTerm(1.0, x, y))],
+                [
+                    MOI.VectorAffineTerm(1, MOI.ScalarAffineTerm(1.0, a)),
+                    MOI.VectorAffineTerm(2, MOI.ScalarAffineTerm(L, y)),
+                ],
+                [0.0, 0.0],
+            )
+            MOI.add_constraint(model, f, MOI.Indicator{MOI.ACTIVATE_ON_ONE}(MOI.LessThan(L)))
+            MOI.set(model, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+            MOI.set(
+                model,
+                MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+                MOI.ScalarAffineFunction([MOI.ScalarAffineTerm(-1.0, a)], 0.0),
+            )
+            MOI.set(model, Attributes.Warnings(), false)
+            @test_throws ToQUBO.Compiler.CompilationError MOI.optimize!(model)
+            @test MOI.get(model, Attributes.CompilationStatus()) == MOI.OTHER_ERROR
+        end
+
+        # 6. Exact order-independent _exact_pbf_bounds across float types and edge cases.
+        @testset "Exact PBF bounds helper" begin
+            w, x, y, z = VI(1), VI(2), VI(3), VI(4)
+            for T in (Float16, Float32, Float64)
+                big = ldexp(one(T), precision(T) + 1)
+                sub = nextfloat(zero(T))
+                fm = floatmax(T)
+
+                # Catastrophic cancellation down to -1 and +1 across permutations.
+                for perm in ((big, one(T)), (one(T), big))
+                    f_neg = PBO.PBF{VI,T}(big, x => -perm[1], y => -perm[2])
+                    @test ToQUBO.Compiler._exact_pbf_bounds(f_neg) === (-one(T), big)
+
+                    f_pos = PBO.PBF{VI,T}(-big, x => perm[1], y => perm[2])
+                    @test ToQUBO.Compiler._exact_pbf_bounds(f_pos) === (-big, one(T))
+                end
+
+                # Cancellation down to a single subnormal unit.
+                f_sub = PBO.PBF{VI,T}(one(T), x => -one(T), y => -sub)
+                @test ToQUBO.Compiler._exact_pbf_bounds(f_sub) === (-sub, one(T))
+
+                # Intermediate overflow cancelled by opposite-sign constant remains finite.
+                f_ovf_cancel = PBO.PBF{VI,T}(-fm, x => fm, y => fm)
+                @test ToQUBO.Compiler._exact_pbf_bounds(f_ovf_cancel) === (-fm, fm)
+
+                # Finite overflowing positive sum plus -Inf constant remains -Inf (not NaN).
+                f_inf_fin = PBO.PBF{VI,T}(T(-Inf), x => fm, y => fm)
+                @test ToQUBO.Compiler._exact_pbf_bounds(f_inf_fin) === (T(-Inf), T(-Inf))
+
+                # True Inf + (-Inf) still produces NaN.
+                f_inf_nan = PBO.PBF{VI,T}(T(-Inf), x => T(Inf))
+                l_in, u_in = ToQUBO.Compiler._exact_pbf_bounds(f_inf_nan)
+                @test l_in === T(-Inf) && isnan(u_in)
+
+                # NaN coefficient returns (NaN, NaN).
+                l_nan, u_nan = ToQUBO.Compiler._exact_pbf_bounds(PBO.PBF{VI,T}(x => T(NaN)))
+                @test isnan(l_nan) && isnan(u_nan)
+
+                # Empty and constant-only.
+                @test ToQUBO.Compiler._exact_pbf_bounds(PBO.PBF{VI,T}()) === (zero(T), zero(T))
+                @test ToQUBO.Compiler._exact_pbf_bounds(PBO.PBF{VI,T}(T(-3))) === (T(-3), T(-3))
+            end
+
+            # BigFloat deterministic PBO.varlt order independent of Dict layout.
+            let
+                big_bf = ldexp(BigFloat(1), precision(BigFloat))
+                bf_plain = PBO.PBF{VI,BigFloat}(
+                    big_bf,
+                    x => -big_bf,
+                    y => -BigFloat(1),
+                    z => -BigFloat(1),
+                )
+                bf_perturbed = PBO.PBF{VI,BigFloat}(big_bf)
+                for k in 10:140
+                    bf_perturbed[VI(k)] = BigFloat(1)
+                end
+                for k in 10:140
+                    bf_perturbed[VI(k)] = BigFloat(0)
+                end
+                bf_perturbed[z] = -BigFloat(1)
+                bf_perturbed[x] = -big_bf
+                bf_perturbed[y] = -BigFloat(1)
+                @test ToQUBO.Compiler._exact_pbf_bounds(bf_plain) ==
+                      ToQUBO.Compiler._exact_pbf_bounds(bf_perturbed)
+            end
+        end
+    end
+
+    return nothing
+end
+
 function test_compiler_constraints()
     @testset "→ Constraints" verbose = true begin
         test_compiler_constraints_quadratic()
@@ -1735,6 +2220,7 @@ function test_compiler_constraints()
         test_compiler_constraints_linear_penalty_requires_hint()
         test_compiler_constraints_sign_definite_penalty()
         test_compiler_quadratic_inequality_bound_rounding()
+        test_compiler_exact_constraint_bound_guards()
         test_compiler_constraints_quadratic_greater_than_always_feasible()
         test_compiler_constraints_feasibility_actions()
         test_compiler_affine_inequality_bound_rounding()

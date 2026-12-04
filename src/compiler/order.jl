@@ -114,28 +114,117 @@ function _finish_exact_dyadic(::Type{T}, exact::Tuple{BigInt,Int}) where {T<:_Ex
     return ldexp(T(significand), exponent + shift)
 end
 
+@inline function _accumulate_nonneg_dyadic(
+    value::T,
+    exact,
+    mag::T,
+) where {T<:_ExactSumFloat}
+    total = value + mag
+
+    if exact === missing || !isfinite(mag)
+        exact = missing
+    elseif exact isa Tuple{BigInt,Int}
+        exact = _add_exact_dyadic(exact, mag)
+    elseif !(
+        isfinite(total) &&
+        (value >= mag ? (total - value == mag) : (total - mag == value))
+    )
+        m, e = _exact_sum_dyadic(value)
+        exact = _add_exact_dyadic((BigInt(m), e), mag)
+    end
+
+    return total, exact
+end
+
+function _combine_bound_dyadic(
+    ::Type{T},
+    c0::T,
+    mag_val::T,
+    mag_exact,
+    sign::Int,
+) where {T<:_ExactSumFloat}
+    if isnan(c0) || mag_exact === missing
+        return sign > 0 ? c0 + mag_val : c0 - mag_val
+    elseif !isfinite(c0)
+        return c0
+    elseif mag_exact isa Tuple{BigInt,Int}
+        exact = sign > 0 ? mag_exact : (-mag_exact[1], mag_exact[2])
+        exact = _add_exact_dyadic(exact, c0)
+        return _finish_exact_dyadic(T, exact)
+    end
+
+    delta = sign > 0 ? mag_val : -mag_val
+    total = c0 + delta
+    if isfinite(total) &&
+       (abs(c0) >= abs(delta) ? (total - c0 == delta) : (total - delta == c0))
+        return total
+    end
+
+    m, e = _exact_sum_dyadic(c0)
+    exact = _add_exact_dyadic((BigInt(m), e), delta)
+    return _finish_exact_dyadic(T, exact)
+end
+
+function _exact_pbf_bounds(f::PBO.PBF{VI,T}) where {T<:_ExactSumFloat}
+    c0 = zero(T)
+    neg_val = zero(T)
+    neg_exact = nothing
+    pos_val = zero(T)
+    pos_exact = nothing
+
+    for (ω, c) in f
+        if isnan(c)
+            return T(NaN), T(NaN)
+        elseif isempty(ω)
+            c0 = c
+        elseif c < zero(T)
+            neg_val, neg_exact = _accumulate_nonneg_dyadic(neg_val, neg_exact, -c)
+        elseif c > zero(T)
+            pos_val, pos_exact = _accumulate_nonneg_dyadic(pos_val, pos_exact, c)
+        end
+    end
+
+    l = _combine_bound_dyadic(T, c0, neg_val, neg_exact, -1)
+    u = _combine_bound_dyadic(T, c0, pos_val, pos_exact, 1)
+    return l, u
+end
+
+function _exact_pbf_bounds(f::PBO.PBF{VI,T}) where {T<:AbstractFloat}
+    c0 = zero(T)
+    l_terms = zero(T)
+    u_terms = zero(T)
+
+    for (ω, c) in _ordered_heuristic_terms(f)
+        if isnan(c)
+            return T(NaN), T(NaN)
+        elseif isempty(ω)
+            c0 = c
+        elseif c < zero(T)
+            l_terms += c
+        elseif c > zero(T)
+            u_terms += c
+        end
+    end
+
+    return c0 + l_terms, c0 + u_terms
+end
+
+_exact_pbf_bounds(f::PBO.PBF) = PBO.bounds(f)
+
+function _constraint_bounds(model::Virtual.Model, g::PBO.PBF)
+    if Attributes.stable_compilation(model)
+        return _exact_pbf_bounds(g)
+    end
+    return PBO.bounds(g)
+end
+
 function _stable_maxgap(f::PBO.PBF{VI,T}) where {T<:_ExactSumFloat}
     value = zero(T)
     exact = nothing
 
     for (ω, c) in f
         isempty(ω) && continue
-        mag = abs(c)
-        total = value + mag
-
-        if exact === missing || !isfinite(mag)
-            exact = missing
-        elseif exact isa Tuple{BigInt,Int}
-            exact = _add_exact_dyadic(exact, mag)
-        elseif !(
-            isfinite(total) &&
-            (value >= mag ? (total - value == mag) : (total - mag == value))
-        )
-            m, e = _exact_sum_dyadic(value)
-            exact = _add_exact_dyadic((BigInt(m), e), mag)
-        end
-
-        value = total
+        value, exact = _accumulate_nonneg_dyadic(value, exact, abs(c))
     end
 
     return exact isa Tuple{BigInt,Int} ? _finish_exact_dyadic(T, exact) : value
