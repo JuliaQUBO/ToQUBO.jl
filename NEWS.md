@@ -1,5 +1,26 @@
 # Release Notes
 
+## v0.8.3 - 2026-12-04
+
+### Breaking changes
+
+- No breaking changes. Public APIs, defaults, `reformulation_metadata` schema, and dependency compatibility remain on the 0.8 line.
+
+### Changelog
+
+- Guard constraint feasibility classification and residual-bound handling against floating-point cancellation and dictionary-order drift across native constraints (#285, #287, #289):
+  - Verify finite affine inequalities in exact arithmetic and recover equivalent Boolean covering inequalities via coefficient capping when rounded bounds are in dispute (#285).
+  - Verify apparent redundancy and infeasibility in exact arithmetic across native scalar equalities (`SAF`, `SQF`, `SNF` in `EqualTo`) and non-affine scalar inequalities (`SQF`, `SNF` in `LessThan`, `GreaterThan`, and lowered `MOI.Interval`, including indicator inner constraints), raising `CompilationError` (`MOI.OTHER_ERROR`) rather than omitting violating constraints or misreporting `MOI.INFEASIBLE` (#287, #289).
+  - Verify emitted residuals are genuinely sign-definite before taking linear-penalty shortcuts under `QuadraticPenalty`, falling back cleanly to squared-penalty (or exact-sized slack plus squared-penalty) paths on unverified decimal ties or cancelled residuals, with synchronized penalty certification (#289).
+- Expand `StableCompilation()` determinism across Julia versions, precompile caches, and dictionary layouts (#278, #279, #280, #281, #282, #283, #284, #286, #288, #289, #290):
+  - Stabilize target objective affine/quadratic term ordering (#284), `StableQuadratization` contract coverage (#286), heuristic penalty term traversal (#281), penalty validation diagnostic precedence and fixed-width rational scaling (#280), conflicting-incumbent alias preservation on copy (#278), and exact dyadic source-evaluation accumulation (#282).
+  - Stabilize fractional relaxed-GCD constraint discretization, fractional penalty-gap reduction, `LegacyPenalty` objective maxgap estimation, and native constraint residual bounds under `StableCompilation()` using exact single-rounded IEEE-754 summation for `Float16`/`Float32`/`Float64` and `PseudoBooleanOptimization.varlt` order for other floating-point types (#283, #288, #289).
+  - Document the full environment-independence guarantee and stated limitations in `StableCompilation()` and the compiler/results manuals (#290).
+
+### Maintenance
+
+- Synchronize `v0.8.3` citation metadata with reserved Zenodo version DOI `10.5281/zenodo.24811418` under evergreen concept DOI `10.5281/zenodo.21763525`. Source licensing remains MPL-2.0; archival publication remains manual and the legacy GitHub-Zenodo integration stays disabled.
+
 ## v0.8.2 - 2026-11-19
 
 ### Changelog
