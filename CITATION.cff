@@ -25,13 +25,13 @@ abstract: >-
 repository-code: "https://github.com/JuliaQUBO/ToQUBO.jl"
 url: "https://juliaqubo.github.io/ToQUBO.jl/"
 license: MPL-2.0
-version: "0.8.3"
+version: "0.9.0"
 date-released: 2026-12-04
 doi: "10.5281/zenodo.21763525"
 identifiers:
   - type: doi
-    value: "10.5281/zenodo.24811418"
-    description: "Zenodo DOI for version 0.8.3"
+    value: "10.5281/zenodo.24838398"
+    description: "Zenodo DOI for version 0.9.0"
 keywords:
   - Julia
   - mathematical optimization
